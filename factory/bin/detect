@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Work out a repo's install, lint, typecheck, test and build commands.
+
+Usage:
+  detect [<repo>]            print the commands it found, as JSON
+  detect [<repo>] --write    write them into <repo>/factory/checks.sh
+  detect [<repo>] --verify   write, then run checks.sh and report the exit code
+
+The factory cannot gate anything until checks.sh is real: the shipped one exits
+1, so every job would fail its first gate. On a repo you have never seen — a
+forked problem repo at the start of a timed event — filling it in by hand is the
+slowest possible start.
+
+Detection is deterministic: it reads the manifests a repo already has. No model
+is called, so this costs nothing and cannot hallucinate a command that does not
+exist. Anything it cannot work out is left for a human, loudly.
+"""
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HEADER = """#!/usr/bin/env bash
+# The repo's checks. Exit 0 only when the branch is fit to review.
+#
+# Written by factory/bin/detect on {stack}. Check it: the gate runs exactly
+# this, from the main checkout, with a job's worktree as the working directory.
+# It must be non-interactive, must not rewrite files (no --fix, no -u snapshot
+# updates), and must exit non-zero on any failure.
+set -euo pipefail
+"""
+
+
+def has(root, *names):
+    return any((root / n).exists() for n in names)
+
+
+def pkg_scripts(root):
+    try:
+        return json.loads((root / "package.json").read_text()).get("scripts", {})
+    except Exception:
+        return {}
+
+
+def node_runner(root):
+    if (root / "pnpm-lock.yaml").exists():
+        return "pnpm", "pnpm install --frozen-lockfile"
+    if (root / "yarn.lock").exists():
+        return "yarn", "yarn install --frozen-lockfile"
+    if (root / "bun.lockb").exists() or (root / "bun.lock").exists():
+        return "bun", "bun install --frozen-lockfile"
+    return "npm", "npm ci --prefer-offline --no-audit --no-fund" if (root / "package-lock.json").exists() else "npm install"
+
+
+def detect_node(root):
+    scripts = pkg_scripts(root)
+    runner, install = node_runner(root)
+    out = {"stack": f"node ({runner})", "install": install, "steps": []}
+    # Only scripts the repo actually defines, in the order they should run.
+    for name in ("lint", "typecheck", "type-check", "tsc", "build"):
+        if name in scripts and name != "build":
+            out["steps"].append((name, f"{runner} run {name}"))
+    if "test" in scripts:
+        extra = " -- --run" if re.search(r"\bvitest\b", scripts["test"]) else ""
+        out["steps"].append(("test", f"{runner} run test{extra}"))
+    if "build" in scripts:
+        out["steps"].append(("build", f"{runner} run build"))
+    return out if out["steps"] else None
+
+
+def detect_python(root):
+    text = (root / "pyproject.toml").read_text() if (root / "pyproject.toml").exists() else ""
+    uses_uv = (root / "uv.lock").exists()
+    uses_poetry = "[tool.poetry]" in text
+    pre = "uv run " if uses_uv else ("poetry run " if uses_poetry else "")
+    # Only install the project itself when it is actually packaged. A pyproject
+    # that just configures ruff has no build backend, and `pip install -e .`
+    # fails on it — which would fail the gate for every job.
+    packaged = "[build-system]" in text or (root / "setup.py").exists()
+    if uses_uv:
+        install = "uv sync --frozen"
+    elif uses_poetry:
+        install = "poetry install --no-interaction"
+    elif (root / "requirements.txt").exists():
+        install = "python3 -m pip install -q -r requirements.txt"
+    elif packaged:
+        install = "python3 -m pip install -q -e ."
+    else:
+        install = None
+    steps = []
+    if "[tool.ruff" in text or has(root, "ruff.toml", ".ruff.toml"):
+        steps.append(("lint", f"{pre}ruff check ."))
+    elif has(root, ".flake8", "setup.cfg") and "flake8" in (root / "setup.cfg").read_text() if (root / "setup.cfg").exists() else False:
+        steps.append(("lint", f"{pre}flake8"))
+    if "[tool.mypy" in text or has(root, "mypy.ini", ".mypy.ini"):
+        steps.append(("typecheck", f"{pre}mypy ."))
+    has_pytest = "pytest" in text or has(root, "pytest.ini", "conftest.py") or \
+        any(root.glob("tests/conftest.py"))
+    if has_pytest:
+        steps.append(("test", f"{pre}pytest -q"))
+    elif any(root.glob("tests/test_*.py")) or any(root.glob("test_*.py")):
+        steps.append(("test", f"{pre}python3 -m unittest discover -s tests -t ."))
+    if not steps:
+        return None
+    return {"stack": "python" + (" (uv)" if uses_uv else " (poetry)" if uses_poetry else ""),
+            "install": install, "steps": steps}
+
+
+def detect_go(root):
+    return {"stack": "go", "install": "go mod download",
+            "steps": [("vet", "go vet ./..."), ("build", "go build ./..."),
+                      ("test", "go test ./...")]}
+
+
+def detect_rust(root):
+    steps = [("build", "cargo build --locked"), ("test", "cargo test --locked")]
+    if has(root, "clippy.toml", ".clippy.toml"):
+        steps.insert(0, ("lint", "cargo clippy -- -D warnings"))
+    return {"stack": "rust", "install": None, "steps": steps}
+
+
+def detect_make(root):
+    try:
+        text = (root / "Makefile").read_text()
+    except Exception:
+        return None
+    targets = set(re.findall(r"^([A-Za-z0-9_-]+):", text, re.M))
+    steps = [(t, f"make {t}") for t in ("lint", "typecheck", "test", "build") if t in targets]
+    return {"stack": "make", "install": "make install" if "install" in targets else None,
+            "steps": steps} if steps else None
+
+
+def detect_java(root):
+    if (root / "pom.xml").exists():
+        return {"stack": "maven", "install": None,
+                "steps": [("test", "mvn -B -q test"), ("build", "mvn -B -q package -DskipTests")]}
+    wrapper = "./gradlew" if (root / "gradlew").exists() else "gradle"
+    return {"stack": "gradle", "install": None,
+            "steps": [("test", f"{wrapper} test"), ("build", f"{wrapper} build -x test")]}
+
+
+def runnable(cmd):
+    """Is the first token of this command actually on PATH?
+
+    A repo that configures ruff does not necessarily have ruff installed. Emitting
+    a command whose binary is missing fails the gate with exit 127 for every job,
+    which looks like a broken factory rather than a missing tool.
+    Commands that go through a runner (uv run, npm run, make, ./gradlew) are left
+    alone: the runner resolves them, and it is what the repo itself uses.
+    """
+    first = cmd.split()[0]
+    if first in {"uv", "poetry", "npm", "pnpm", "yarn", "bun", "make", "mvn", "gradle"}:
+        return shutil.which(first) is not None
+    if first.startswith("./"):
+        return True
+    return shutil.which(first) is not None
+
+
+def prune(found):
+    """Drop steps whose tool is missing, and say which."""
+    kept, dropped = [], []
+    for name, cmd in found["steps"]:
+        (kept if runnable(cmd) else dropped).append((name, cmd))
+    found["steps"] = kept
+    found["skipped"] = [{"step": n, "command": c, "why": f"{c.split()[0]} is not installed"}
+                        for n, c in dropped]
+    if found.get("install") and not runnable(found["install"]):
+        found["skipped"].append({"step": "install", "command": found["install"],
+                                 "why": f"{found['install'].split()[0]} is not installed"})
+        found["install"] = None
+    return found
+
+
+def detect(root):
+    root = Path(root).resolve()
+    order = [
+        (lambda: (root / "package.json").exists(), detect_node),
+        (lambda: has(root, "pyproject.toml", "setup.py", "requirements.txt") or
+                 any(root.glob("tests/test_*.py")), detect_python),
+        (lambda: (root / "go.mod").exists(), detect_go),
+        (lambda: (root / "Cargo.toml").exists(), detect_rust),
+        (lambda: has(root, "pom.xml", "build.gradle", "build.gradle.kts"), detect_java),
+        (lambda: (root / "Makefile").exists(), detect_make),
+    ]
+    for applies, fn in order:
+        if applies():
+            found = fn(root)
+            if found:
+                return prune(found)
+    # A Makefile is the last resort even when another manifest matched nothing.
+    return prune(detect_make(root) or {"stack": "unknown", "install": None, "steps": []})
+
+
+def render(found):
+    lines = [HEADER.format(stack=found["stack"])]
+    if found["install"]:
+        lines.append(f'echo "== install"\n{found["install"]}\n')
+    for name, cmd in found["steps"]:
+        lines.append(f'echo "== {name}"\n{cmd}\n')
+    if not found["steps"]:
+        lines.append('echo "factory/bin/detect could not work out this repo\'s checks." >&2\n'
+                     'echo "Fill this file in by hand before running the factory." >&2\nexit 1\n')
+    return "\n".join(lines)
+
+
+def main(argv):
+    if argv and argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return 0
+    flags = {a for a in argv if a.startswith("--")}
+    rest = [a for a in argv if not a.startswith("--")]
+    root = Path(rest[0]).resolve() if rest else Path.cwd()
+    found = detect(root)
+    script = root / "factory" / "checks.sh"
+
+    if not (flags & {"--write", "--verify"}):
+        print(json.dumps(found, indent=2))
+        return 0
+
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(render(found))
+    script.chmod(0o755)
+    print(f"detect: {found['stack']} → {script}")
+    for name, cmd in found["steps"]:
+        print(f"  {name:10} {cmd}")
+    for s in found.get("skipped", []):
+        print(f"  {'(skipped)':10} {s['command']}  — {s['why']}", file=sys.stderr)
+    if not found["steps"]:
+        print("detect: no checks found; checks.sh exits 1 until you fill it in", file=sys.stderr)
+        return 1
+    if "--verify" not in flags:
+        return 0
+
+    print("detect: running it...")
+    res = subprocess.run(["bash", str(script)], cwd=root, capture_output=True, text=True)
+    tail = "\n".join((res.stdout + res.stderr).rstrip().splitlines()[-15:])
+    print(f"detect: checks.sh exited {res.returncode}")
+    print("\n".join("  " + l for l in tail.splitlines()))
+    if res.returncode != 0:
+        print("detect: fix checks.sh (or the repo) before running the factory; "
+              "the gate fails every job until this passes on the base branch", file=sys.stderr)
+    return res.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

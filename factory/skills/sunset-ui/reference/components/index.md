@@ -1,0 +1,119 @@
+---
+name: components/index.md
+version: 0.18.0
+status: stable
+updated: 2026-12-09
+---
+> @coditas-ai/sunset-ui 0.18.0. Generated, do not edit. The real copy is node_modules/@coditas-ai/sunset-ui/agents/components/index.md.
+
+# Sunset UI: components
+
+One file per component family, in the docs' order. Each has the family's sections, examples and API.
+
+- components/sunset-provider.md: SunsetProvider. The root every Sunset component needs: theme, style scope, portal container and tooltips.
+- components/button.md: Button. A clickable action, as a button or a link, in five styles and four sizes.
+- components/button-group.md: ButtonGroup. Joins related buttons into one control with shared borders.
+- components/filter-chip.md: FilterChip. A chip that switches a filter on and off, with an optional coloured dot and count.
+- components/link.md: Link. A text link for a sentence or a line of its own, underlined on hover.
+- components/theme-toggle.md: ThemeToggle. A button that switches the page between light and dark. Off in this release: it renders nothing, and apps show the theme their SunsetProvider sets.
+- components/toggle.md: Toggle. A button that stays pressed or unpressed.
+- components/toggle-group.md: ToggleGroup. A set of toggles where one, or several, can be on.
+- components/ai-icons.md: AI icons. Twelve icons for what an assistant does, on Phosphor's grid and Sunset's line.
+- components/answer-actions.md: AnswerActions. The row under an answer: copy it, and rate it good or bad.
+- components/attachment.md: Attachment. A file attached to a message, with upload progress.
+- components/border-beam.md: BorderBeam. A beam of light that travels around its content's border.
+- components/bubble.md: Bubble. A chat bubble for a message's text, with reactions.
+- components/chain-of-thought.md: ChainOfThought. The working behind an answer: a card that opens into the steps, joined by a branching trail.
+- components/composer.md: Composer. The message box of a chat interface: text, actions and a send button.
+- components/message.md: Message. One message in a conversation, with avatar, header and footer.
+- components/message-scroller.md: MessageScroller. The scrolling list of a conversation that follows new messages.
+- components/suggestions.md: Suggestions. Questions to ask, as pills or as a tab on the top edge of an input.
+- components/thinking-line.md: ThinkingLine. What an assistant shows while its answer is on the way: a small orb and a shimmering line that steps through what it is doing.
+- components/thinking-orb.md: ThinkingOrb. An animated orb that shows an assistant listening, thinking or answering.
+- components/voice-composer.md: VoiceComposer. A voice turn: the orb, the live transcript, one large mic button and a text fallback.
+- components/avatar.md: Avatar. A person's picture, with initials when there's no picture.
+- components/badge.md: Badge. A small label for status or a count.
+- components/carousel.md: Carousel. Slides content horizontally or vertically, one or several at a time.
+- components/chart.md: Chart. Themed charts built from recharts parts, with Sunset's tooltip and legend.
+- components/code-block.md: CodeBlock. A block of code or JSON in the mono font, on a muted surface that scrolls sideways. Optional line numbers and a highlighted range.
+- components/contact-card.md: ContactCard. A person's contact details in a card: avatar, name, role and company, email and phone, and an optional row of actions.
+- components/data-table.md: Data table. Small parts that sit on Table: toolbar, filters, sortable headers, selection, row actions and a pager. You keep the data and the state.
+- components/description-list.md: DescriptionList. Label and value pairs as a definition list, with a closing total row.
+- components/entity-header.md: EntityHeader. The top of a page about one thing: a picture, a name, a line of detail, figures and actions.
+- components/event-calendar.md: EventCalendar. A schedule: a month grid with event pills, or a week against an hour axis.
+- components/flow-diagram.md: FlowDiagram. A workflow body drawn as a graph: steps in sequence, parallel fans, branches, loops and try/catch, with each step's run status. Plus a one-line mini for a list row.
+- components/goal-card.md: GoalCard. A goal and its progress: a title with an icon chip, the current figure out of the target, a ticked bar and a status line.
+- components/kbd.md: Kbd. Shows a keyboard key or shortcut.
+- components/marker.md: Marker. An inline label with an icon, for status or category.
+- components/notification-row.md: NotificationRow. One notification as a clickable row: a category badge, the time, an unread dot, a title, a description and name pills.
+- components/share-bar.md: ShareBar. One bar split into parts, each as wide as its share of the whole, with a legend.
+- components/stat-card.md: StatCard. A KPI tile: a large figure, its label and a supporting line, with an optional change badge and icon.
+- components/table.md: Table. Rows and columns of data.
+- components/text.md: Text. Text on the type scale, inline code, and a value to copy.
+- components/timeline.md: Timeline. A vertical timeline with a line and a dot per entry: a day's schedule, or an activity log.
+- components/tree.md: Tree. A hierarchy drawn as a tree with branch lines: each node a label, with an optional figure at the right.
+- components/user-badge.md: UserBadge. A person as a 24px badge: a picture or initials, with an optional name and online ring.
+- components/alert.md: Alert. A message in the page: information or an error.
+- components/banner.md: Banner. A full-width notice across the top of a page or app.
+- components/page-state.md: PageState. Fills the page area with a loading message or an error and its retry action.
+- components/progress.md: Progress. Shows how far a task has got.
+- components/skeleton.md: Skeleton. A pulsing placeholder while content loads.
+- components/sonner.md: Sonner. Toast notifications that appear briefly over the page.
+- components/spinner.md: Spinner. An indeterminate loading indicator.
+- components/calendar.md: Calendar. A month grid for picking a date, several dates or a range.
+- components/checkbox.md: Checkbox. A box that is checked, unchecked or indeterminate.
+- components/color-swatch.md: ColorSwatch. A row of round colour swatches to pick one.
+- components/combobox.md: Combobox. A text field that filters a list of options as you type.
+- components/date-picker.md: DatePicker. A field that opens a calendar to pick a date, a date and time, a date range or a time.
+- components/dropzone.md: Dropzone. An area to drop files on, or browse for them, with the list of chosen files.
+- components/field.md: Field. Lays out a label, control, description and error as one form field.
+- components/input.md: Input. A single-line text field.
+- components/input-group.md: InputGroup. An input or textarea with icons, text or buttons attached inside its border.
+- components/input-otp.md: InputOTP. A one-time-code field, one box per character.
+- components/label.md: Label. A caption for a form control.
+- components/month-range-picker.md: MonthRangePicker. A field that opens a year of months to pick a range of whole months.
+- components/native-select.md: NativeSelect. The browser's own select, styled to match.
+- components/questionnaire.md: Questionnaire. A step-by-step set of questions with validation and progress.
+- components/radio-group.md: RadioGroup. A set of options where exactly one is chosen.
+- components/rating-group.md: RatingGroup. Five stars where each one is its own toggle, for picking levels in a filter.
+- components/select.md: Select. Picks one option from a list in a popup.
+- components/slider.md: Slider. Picks a value, or a range, by dragging along a track.
+- components/switch.md: Switch. An on/off control that takes effect immediately.
+- components/textarea.md: Textarea. A multi-line text field that grows with its content.
+- components/year-picker.md: YearPicker. A field that opens a grid of 12 years to pick one.
+- components/accordion.md: Accordion. A stack of sections that expand one at a time, or several.
+- components/aspect-ratio.md: AspectRatio. Keeps its content at a fixed width-to-height ratio.
+- components/card.md: Card. A container for one topic: header, content and footer.
+- components/collapsible.md: Collapsible. Shows and hides a section of content.
+- components/empty.md: Empty. The placeholder shown when there's nothing to show yet.
+- components/grid.md: Grid. A 12-column grid; each GridItem covers some of the columns.
+- components/illustration.md: Illustration. Six spot illustrations for empty and end states, drawn in the theme's colours.
+- components/item.md: Item. A row with media, a title, a description and actions.
+- components/page.md: Page. The page column and the sections inside it: the blocks of a page, 12px apart.
+- components/page-header.md: PageHeader. The header of a page: a title, a description and actions, on a frosted card.
+- components/resizable.md: Resizable. Panels the user resizes by dragging the handle between them.
+- components/scroll-area.md: ScrollArea. A scrollable region with a styled scrollbar.
+- components/separator.md: Separator. A thin line between groups of content.
+- components/stack.md: Stack. Lines up its children in a row or a column, with a gap from the spacing scale.
+- components/breadcrumb.md: Breadcrumb. Shows where the current page sits in the site's hierarchy.
+- components/navigation-menu.md: NavigationMenu. Top-level site navigation with dropdown panels.
+- components/pagination.md: Pagination. Links to the pages of a long list.
+- components/sidebar.md: Sidebar. An app's side navigation: collapsible, with groups, menus and a mobile sheet.
+- components/stepper.md: Stepper. Shows where the user is in a sequence of steps.
+- components/tabs.md: Tabs. Switches between panels of content in the same place.
+- components/top-bar.md: TopBar. The frosted bar at the top of the page canvas: breadcrumb and actions.
+- components/alert-dialog.md: AlertDialog. A dialog that asks the user to confirm or cancel before continuing.
+- components/command.md: Command. A searchable list of commands, inline or as a dialog.
+- components/context-menu.md: ContextMenu. A menu that opens on right-click.
+- components/dialog.md: Dialog. A window over the page for a focused task.
+- components/drawer.md: Drawer. A panel that slides up from the bottom and can be dragged closed.
+- components/dropdown-menu.md: DropdownMenu. A menu of actions that opens from a button.
+- components/hover-card.md: HoverCard. A preview card shown while hovering a link or name.
+- components/menubar.md: Menubar. A row of menus, like an application's menu bar.
+- components/popover.md: Popover. Rich content in a floating panel next to its trigger.
+- components/sheet.md: Sheet. A panel that slides in from an edge of the screen.
+- components/tooltip.md: Tooltip. A short label that appears on hover or focus.
+- components/calendar-card.md: CalendarCard. A calendar in a card: a month grid with event dots and the selected day's events, or today's agenda.
+- components/list-row.md: ListRow. One row of a widget's list: a leading slot, a title and a meta line, and a trailing slot.
+- components/todo.md: Todo. A to-do list in a card: add a task, check it off, delete it.
+- components/widget-source.md: Widget source. How a widget gets its data: a `source` with an async `load()`, and a mock one for docs and tests.

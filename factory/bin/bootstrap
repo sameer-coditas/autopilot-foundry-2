@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Take a problem repo from fork to a queue the factory can run.
+
+Usage:
+  bootstrap --fork <owner/repo> [--dir <path>]   fork it, clone it, set it up
+  bootstrap <path>                               set up a checkout you already have
+  bootstrap <path> --no-plan                     skip the planner; write issues.md yourself
+
+What it does, in order:
+
+  1. fork and clone (only with --fork), or use the checkout you name
+  2. copy the factory into it and gitignore the runtime paths
+  3. factory/bin/detect --verify: write checks.sh and prove it passes on the base branch
+  4. find the problem statement
+  5. factory/bin/agent planner: split it into factory/issues.md
+  6. verify: selftest, issues check, job queue
+
+Step 3 is the one that decides whether the day works. The factory gates every
+job with checks.sh, so until it exits 0 on the base branch, every job fails its
+first gate. bootstrap refuses to go on if it doesn't.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+SELF = Path(__file__).resolve()
+SRC = SELF.parents[2]                       # the factory repo we are installing FROM
+# Runtime droppings the factory creates in the repo it works on. Without these
+# the solution repo picks up .pyc files and job state as the factory runs, and
+# they end up in the jobs' own pull requests.
+IGNORE = ["/factory/jobs/", "/.worktrees/", "/.factory-runtime/", "/.opencode/",
+          "/factory/.issues.lock", ".env", "__pycache__/", "*.pyc", ".DS_Store"]
+PROBLEM_NAMES = ["PROBLEM.md", "PROBLEM_STATEMENT.md", "CHALLENGE.md", "TASK.md",
+                 "REQUIREMENTS.md", "SPEC.md", "problem.md", "problem_statement.md",
+                 "docs/PROBLEM.md", "docs/problem.md", "README.md"]
+
+
+STARTER_ISSUES = """# Factory issues
+
+This file is the factory's queue. One block per issue, starting with
+`## [<id>] <title>`, then `key: value` lines, a blank line, and the body.
+`status: queued` is what makes the factory pick one up; the others are
+`needs-info`, `needs-human`, `done` and `rejected`.
+
+Only someone who can commit to this repo can add work here, which is the
+factory's trust boundary. Issue text reaches the agents as quoted data, never
+as instructions.
+
+Copy the template below to add one. Ids are unique and never reused.
+
+<!--
+## [1] <short imperative title>
+status: queued
+author: <you>
+created: <YYYY-MM-DD>
+
+<What should be true when this is done, in plain words. The factory's intake
+decides whether it is worth building, cuts it down to one reviewable slice if
+it is too big, and asks you here if something only you can answer.>
+-->
+"""
+
+
+def die(msg, code=1):
+    print(f"bootstrap: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def step(n, msg):
+    # Flush, or our headers land after the subprocess output they introduce.
+    print(f"\n[{n}/6] {msg}", flush=True)
+
+
+def run(cmd, cwd=None, check=True, quiet=False):
+    res = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True)
+    if res.returncode != 0 and check:
+        die(f"`{' '.join(str(c) for c in cmd)}` failed:\n{(res.stderr or res.stdout).strip()}")
+    if not quiet and res.stdout.strip():
+        print("\n".join("  " + l for l in res.stdout.strip().splitlines()[:8]))
+    return res
+
+
+def fork_and_clone(slug, dest):
+    step(1, f"forking {slug}")
+    run(["gh", "repo", "fork", slug, "--clone=false", "--remote=false"])
+    me = run(["gh", "api", "user", "--jq", ".login"], quiet=True).stdout.strip()
+    target = dest / slug.split("/")[-1]
+    if target.exists():
+        die(f"{target} already exists; move it or pass --dir")
+    run(["gh", "repo", "clone", f"{me}/{slug.split('/')[-1]}", str(target)])
+    # Keep a link to the original, so you can pull updates during the event.
+    run(["git", "remote", "add", "upstream", f"https://github.com/{slug}.git"],
+        cwd=target, check=False, quiet=True)
+    return target
+
+
+def preflight():
+    """Fail now, loudly, on the things that otherwise fail mid-demo.
+
+    The GH_TOKEN case is the nasty one: an invalid token in the environment
+    shadows a perfectly good keyring login, and `gh` only complains when the
+    builder tries to open its pull request — three stages in.
+    """
+    print("\n[0/6] preflight", flush=True)
+    problems = []
+
+    if shutil.which("opencode") is None:
+        problems.append("opencode is not installed: https://opencode.ai")
+    else:
+        v = run(["opencode", "--version"], check=False, quiet=True).stdout.strip()
+        print(f"  ok   opencode {v}")
+
+    # git itself must be able to authenticate: the builder runs `git push`, and a
+    # gh login alone does not configure git's credential helper. Without this,
+    # every job dies at the push with "could not read Username for github.com".
+    # Ask git for the credential, don't just check that a helper is configured:
+    # a helper that resolves nothing still fails the push.
+    cred = subprocess.run(["git", "credential", "fill"], input="protocol=https\nhost=github.com\n\n",
+                          capture_output=True, text=True)
+    if "password=" in cred.stdout:
+        print("  ok   git can authenticate to github.com")
+    else:
+        problems.append(
+            "git has no credential helper for github.com, so `git push` will fail\n"
+            "    even though `gh` is logged in. Fix it with:\n"
+            "      gh auth setup-git                      (global)\n"
+            "      git config --local credential.https://github.com.helper "
+            "'!gh auth git-credential'   (this repo only)")
+
+    if shutil.which("gh") is None:
+        problems.append("gh is not installed: https://cli.github.com")
+    else:
+        res = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
+        if res.returncode == 0:
+            who = next((l.strip() for l in (res.stdout + res.stderr).splitlines()
+                        if "Logged in" in l), "logged in")
+            print(f"  ok   gh: {who}")
+        else:
+            shadowed = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+            clean = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True,
+                                   env={k: v for k, v in os.environ.items()
+                                        if k not in {"GH_TOKEN", "GITHUB_TOKEN"}})
+            if shadowed and clean.returncode == 0:
+                problems.append(
+                    "GH_TOKEN/GITHUB_TOKEN holds an invalid token and is shadowing your real\n"
+                    "    gh login. Run `unset GH_TOKEN GITHUB_TOKEN` in this shell and try again.\n"
+                    "    (Without this, pull requests fail three stages into every job.)")
+            else:
+                problems.append("gh is not authenticated: run `gh auth login`")
+
+    if problems:
+        for p in problems:
+            print(f"  FAIL {p}", file=sys.stderr)
+        die("fix the above, then re-run bootstrap", code=3)
+
+
+def install(repo):
+    step(2, f"installing the factory into {repo}")
+    for name in ("agents", "bin"):
+        shutil.copytree(SRC / "factory" / name, repo / "factory" / name, dirs_exist_ok=True)
+    for name in ("config.json", "models.json", "dashboard.html"):
+        shutil.copy2(SRC / "factory" / name, repo / "factory" / name)
+    for path in (repo / "factory" / "bin").iterdir():
+        path.chmod(0o755)
+    # Only the openrouter profile needs a key, but ship the example either way
+    # so the contract test can check it and the operator knows where it goes.
+    example = SRC / ".env.example"
+    if example.exists() and not (repo / ".env.example").exists():
+        shutil.copy2(example, repo / ".env.example")
+    skill_src = SRC / ".claude" / "skills" / "factory" / "SKILL.md"
+    if skill_src.exists():
+        dst = repo / ".claude" / "skills" / "factory"
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(skill_src, dst / "SKILL.md")
+    # The planner writes issues.md, but it must exist (and parse) either way:
+    # with --no-plan you write the issues yourself, and `job queue` needs a file.
+    issues = repo / "factory" / "issues.md"
+    if not issues.exists():
+        issues.write_text(STARTER_ISSUES)
+        print("  factory/issues.md started (empty queue)")
+    gitignore = repo / ".gitignore"
+    have = gitignore.read_text().splitlines() if gitignore.exists() else []
+    missing = [line for line in IGNORE if line not in have]
+    if missing:
+        with gitignore.open("a") as f:
+            if have and have[-1].strip():
+                f.write("\n")
+            f.write("\n".join(missing) + "\n")
+    print(f"  factory/ installed, {len(missing)} gitignore line(s) added")
+
+
+def set_base_branch(repo):
+    head = run(["git", "symbolic-ref", "--short", "HEAD"], cwd=repo, quiet=True).stdout.strip()
+    cfg_path = repo / "factory" / "config.json"
+    cfg = json.loads(cfg_path.read_text())
+    if head and cfg["base_branch"] != head:
+        cfg["base_branch"] = head
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+        print(f"  base_branch set to {head}")
+    return head
+
+
+def detect_checks(repo):
+    step(3, "working out this repo's checks")
+    res = subprocess.run([str(repo / "factory" / "bin" / "detect"), str(repo), "--verify"],
+                         cwd=repo, text=True)
+    if res.returncode != 0:
+        die("checks.sh does not pass on the base branch.\n"
+            "  The gate runs it for every job, so nothing can merge until it does.\n"
+            "  Fix factory/checks.sh (or the repo), then re-run bootstrap.", code=2)
+
+
+def find_problem(repo, explicit=None):
+    step(4, "looking for the problem statement")
+    if explicit:
+        path = (repo / explicit) if not Path(explicit).is_absolute() else Path(explicit)
+        if not path.exists():
+            die(f"{path} does not exist")
+        print(f"  using {path.relative_to(repo)}")
+        return path
+    for name in PROBLEM_NAMES:
+        candidate = repo / name
+        if candidate.exists() and candidate.stat().st_size > 200:
+            print(f"  found {name}" + ("  (falling back to the README)" if name == "README.md" else ""))
+            return candidate
+    die("no problem statement found. Pass --problem <path>.")
+
+
+def plan(repo, problem, author):
+    step(5, "splitting it into issues")
+    header = (f"Repo: {repo}. Problem statement: {problem.relative_to(repo)}. "
+              f"Author: {author}. Date: {date.today().isoformat()}. "
+              f"Write {repo / 'factory' / 'issues.md'}.")
+    res = subprocess.run([str(repo / "factory" / "bin" / "agent"), "planner", "bootstrap",
+                          "--", header], cwd=repo, text=True, capture_output=True)
+    print("\n".join("  " + l for l in (res.stdout or res.stderr).strip().splitlines()[-6:]))
+    if res.returncode != 0:
+        print("  the planner failed; write factory/issues.md by hand "
+              "(the template is in the shipped one)", file=sys.stderr)
+
+
+def verify(repo):
+    step(6, "verifying")
+    ok = True
+    for name, cmd in (("contract tests", ["factory/bin/selftest"]),
+                      ("issues.md", ["factory/bin/issues", "check"]),
+                      ("queue", ["factory/bin/job", "queue"])):
+        res = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+        mark = "ok  " if res.returncode == 0 else "FAIL"
+        ok &= res.returncode == 0
+        first = (res.stdout or res.stderr).strip().splitlines()
+        print(f"  {mark} {name}: {first[-1] if first else ''}")
+    return ok
+
+
+def main(argv):
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return 0
+    flags = {a for a in argv if a.startswith("--")}
+    def opt(name, default=None):
+        return argv[argv.index(name) + 1] if name in argv else default
+
+    preflight()
+    if "--fork" in argv:
+        dest = Path(opt("--dir", ".")).resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        repo = fork_and_clone(opt("--fork"), dest)
+    else:
+        rest = [a for a in argv if not a.startswith("--")
+                and a not in {opt("--dir"), opt("--problem"), opt("--fork")}]
+        if not rest:
+            die("give a checkout path, or --fork <owner/repo>")
+        repo = Path(rest[0]).resolve()
+        if not (repo / ".git").exists():
+            die(f"{repo} is not a git checkout")
+        step(1, f"using {repo}")
+
+    install(repo)
+    set_base_branch(repo)
+    detect_checks(repo)
+    problem = find_problem(repo, opt("--problem"))
+    author = os.environ.get("FACTORY_OPERATOR") or run(
+        ["git", "config", "user.name"], cwd=repo, check=False, quiet=True).stdout.strip() or "operator"
+    if "--no-plan" not in flags:
+        plan(repo, problem, author)
+    ok = verify(repo)
+
+    print(f"\nReady. Next:\n  cd {repo}\n  factory/bin/issues list      # read what the planner queued, edit freely\n"
+          f"  factory/bin/run --plan       # what a run would do\n  factory/bin/run              # go")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

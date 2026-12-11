@@ -1,0 +1,79 @@
+mindmap
+  root((Autopilot Foundry 2))
+    Queue
+      factory/issues.md
+        one block per issue
+        status queued
+        comment thread
+        trust boundary is commit access
+      bin/issues
+        list, view, render
+        set, comment, replied
+    Agents
+      intake
+        ACCEPT or NEEDS-INFO or REJECT
+        rates risk and surfaces
+        rescopes oversized issues
+      spec-writer
+        writes spec.md
+        testable acceptance criteria
+      builder
+        code, commits, push
+        opens the draft PR
+      reviewers
+        code lens
+        security lens on security surface
+        ux lens on ui surface
+        ui lens on ui surface
+      reconciler
+        runs when 2 or more lenses object
+        merges findings into one list
+        rules on contradictions
+      approver
+        APPROVE or ESCALATE
+    Models
+      factory/models.json
+        one model per agent
+        reviewers routed by risk
+        fallback model per role
+        steps cap per role
+        prices per model
+        profiles paid and free
+      bin/agent
+        resolves the model
+        runs opencode
+        records usage.jsonl
+    Spine
+      bin/job
+        only writer of job.json
+        TRANSITIONS table
+        refuses illegal moves
+        concurrency slots, 3 by default
+        sweep frees stalled slots
+        budget ceiling for the queue
+        overlap between branches
+      bin/gate
+        runs checks.sh
+        protected paths
+        pins the commit it tested
+      bin/route
+        risk and surfaces to lenses
+      bin/selftest
+        contract tests across files
+    Exit
+      GitHub
+        factory job-id branch
+        draft PR that closes the issue
+        gh pr merge
+      issues.md status done
+    Observability
+      dashboard.html
+        board by stage
+        tokens and cost per issue
+        analytics header
+      job analytics
+        tokens in and out
+        cost
+        top model by tokens
+        top model by calls
+        tests passed vs failed

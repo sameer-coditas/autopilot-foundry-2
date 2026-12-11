@@ -1,0 +1,401 @@
+# Autopilot Foundry 2
+
+A software factory that works through a file. Put an issue in
+`factory/issues.md`, run `/factory run`, and agents on open-weight models decide
+whether it's worth building, write a spec, build it, test it with your own
+checks, review it, and open a pull request that closes the issue. The approver
+merges what it's sure of and hands you the rest.
+
+Built on the structure of
+[ZazenCodes' software factory v2](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2),
+with four things changed: **the queue is a file, not GitHub issues**; **every
+model is configurable and open-weight**; **the dashboard reports tokens, cost
+and tests**; and **the factory's own prompts are protected from the jobs it runs**.
+
+## What's different from the reference factory
+
+| | Reference v2 | Autopilot Foundry 2 |
+|---|---|---|
+| Queue | GitHub issues labeled `factory` | `factory/issues.md`, `status: queued` |
+| Trust boundary | GitHub triage access to label | commit access to the repo |
+| Models | Claude, fixed in each agent's frontmatter | `factory/models.json`, open weights on OpenRouter |
+| Runner | Claude Code subagents | `factory/bin/agent` → opencode |
+| Cost | scraped from Claude Code transcripts | `usage.jsonl`, written by our own runner |
+| Dashboard | stage board, cost per job | stage board, **tokens + cost + tests per issue, analytics header** |
+| Protected paths | `checks.sh`, `config.json` | those plus **`agents/*` and `bin/*`** |
+| Pull requests | GitHub | GitHub, unchanged |
+
+Everything else — the stage machine, the gate, the file-per-step protocol, the
+first-line verdicts, the round budget, the escalation rules — is the reference
+design, because it is good.
+
+## Using it: the whole flow
+
+Fork the problem repo on GitHub, clone it, and work inside the fork. Everything
+below happens there.
+
+### 1. Install
+
+```bash
+unset GH_TOKEN GITHUB_TOKEN
+cd <your-fork>
+curl -fsSL https://raw.githubusercontent.com/sameer-coditas/autopilot-foundry-2/main/install.sh | bash
+git add -A && git commit -m "Install the software factory" && git push
+```
+
+The installer preflights your tools, copies the factory in, gitignores what it
+writes at runtime, works out your repo's real test/lint/build commands and
+**proves they pass** before it finishes. Commit it: every job branches from
+`origin/<base_branch>`, so the factory has to be there.
+
+Prefer an agent to do it? Open opencode in the fork and paste:
+
+```text
+Install this software factory in this project from the reference repository:
+
+https://github.com/sameer-coditas/autopilot-foundry-2
+```
+
+It reads [`INSTALL.md`](INSTALL.md) and also tailors the reviewers to your
+stack.
+
+### 2. Build the queue
+
+```
+/factory-plan
+```
+
+The planner reads the problem statement and writes 3–8 scoped issues into
+`factory/issues.md`. **Read them and edit them** — it is a starting point, not
+a decision.
+
+```bash
+factory/bin/issues list
+```
+
+### 3. Run
+
+```bash
+factory/bin/run --plan     # what it would do
+factory/bin/run            # go, 3 jobs at a time
+```
+
+`/factory run` in opencode does the same. The script costs nothing to run: the
+orchestrator is Python, not a model.
+
+### 4. Watch
+
+```bash
+cd factory && python3 -m http.server     # http://localhost:8000/dashboard.html
+factory/bin/job summary                  # tokens, cost, tests per job
+```
+
+### 5. Decide
+
+A job at `needs-human` has its question in `factory/jobs/<id>/decision.md`.
+Merge its PR to approve, or:
+
+```bash
+factory/bin/job feedback 4 <<'EOF'       # send it back, fresh round budget
+Use a dataclass instead of a dict.
+EOF
+factory/bin/job reject 4 <<'EOF'         # drop it
+Out of scope for today.
+EOF
+```
+
+**Full step-by-step runbook, including prerequisites and troubleshooting:**
+[Factory Runbook](https://claude.ai/artifact/Xzs7iN5gsXNPrXBeEtK9TN).
+
+## Requirements
+
+`python3` 3.10+, [`opencode`](https://opencode.ai) 1.19.6+, and an
+authenticated [`gh`](https://cli.github.com/) that can push — **including
+`gh auth setup-git`**, so `git push` works and not just `gh`. No API key and no
+credits: the default models are opencode's own free tier.
+
+## The API key
+
+`factory/bin/agent` reads `<repo>/.env` on every call, so you set the key once:
+
+```bash
+cp .env.example .env
+# OPENROUTER_API_KEY=sk-or-v1-...
+```
+
+Anything already exported wins over the file, so you can override a single call
+without editing anything:
+
+```bash
+OPENROUTER_API_KEY=sk-or-other-key factory/bin/agent intake 001-add-csv-export
+```
+
+Two things worth knowing:
+
+- **The key is never written to disk.** `bin/agent` regenerates an opencode
+  config on every call, and writes opencode's `{env:OPENROUTER_API_KEY}`
+  placeholder into it, passing the real value only in the subprocess
+  environment. `.env` and `.factory-runtime/` are both gitignored.
+- **The variable name is config, not code.** It comes from
+  `provider.api_key_env` in `factory/models.json`. Point the factory at a
+  different gateway by changing `base_url` and `api_key_env` there; the check,
+  the error message and the placeholder all follow.
+
+If the key is missing, the run stops before spending anything:
+
+```
+agent: OPENROUTER_API_KEY is not set. Put it in /your/repo/.env as
+  OPENROUTER_API_KEY=sk-or-v1-...
+or export it in your shell.
+```
+
+## The queue
+
+`factory/issues.md` is the whole queue. One block per issue:
+
+```markdown
+## [4] Add CSV export to the reports page
+status: queued
+author: sameer
+created: 2026-12-11
+
+Let people download the report they're looking at as a CSV. Same columns and
+order as the table on screen, filename from the report title.
+```
+
+`status` is `queued` (run it), `needs-info` (waiting on the author),
+`needs-human` (waiting on you), `done`, or `rejected`. The factory writes the
+status and its own comments back into this file; you write the issues. Because
+it lives in the repo, adding work takes commit access — that is the trust
+boundary that GitHub's label permissions provided in the reference.
+
+Issue text never reaches an agent as a prompt. It is quoted into
+`jobs/<id>/issue.md` under a header telling the agent it is data, and only the
+author's and the factory's comments are included.
+
+## The loop
+
+```
+issues.md, status: queued
+        │
+        ▼
+intake ── NEEDS-INFO → asks the author in issues.md, waits for a reply
+        │  REJECT     → says why in issues.md, status: rejected
+        ▼ ACCEPT, maybe rescoped; rates risk + surfaces
+route (script)    picks reviewer lenses and their models from models.json
+        ▼
+spec-writer → spec.md
+        ▼
+builder → commits, pushes, opens a draft PR "Closes #n"
+        ▼            ▲
+gate (script) ─FAIL──┤  factory/checks.sh; no reviewer runs on a failing build
+        ▼ PASS       │
+reviewers ─CHANGES───┘  code, + ux & ui on UI changes, + security
+        ▼ all PASS
+approver ── APPROVE  → sync with main, gate again, gh pr merge
+          └─ ESCALATE → PR ready for you, issue status: needs-human
+```
+
+One session orchestrates every job, `concurrency` at a time (**3** by default).
+Each job gets its own git worktree and branch. All state lives in
+`factory/jobs/`, so if the session dies, `/factory run` picks every job back up.
+
+See [`docs/MINDMAP.md`](docs/MINDMAP.md) for the full pipeline map, rendered at
+[`docs/mindmap.svg`](docs/mindmap.svg), and [`INSTALL.md                        instructions for the installing agent
+.opencode/command/*.md            /factory, /factory-plan, /factory-status
+install.sh                        the same install, as a script
+docs/RUNBOOK.md`](docs/RUNBOOK.md) for
+running it in front of people.
+
+## Models
+
+Agent prompts carry **no model**. Every assignment lives in
+`factory/models.json`, so swapping models is a config edit:
+
+| Agent | Reference used | We use | Why |
+|---|---|---|---|
+| intake | fable | `qwen/qwen3.8-max-prime` | the hardest judgment, one short call per issue |
+| spec-writer | opus | `z-ai/glm-5.4` | reads real code, writes testable criteria |
+| builder | opus | `moonshotai/kimi-k2.7-code` | the only long agentic loop; a coding specialist |
+| reviewer-code (low risk) | haiku | `qwen/qwen3-30b-a3b-instruct-2507` | cheap read-and-judge |
+| reviewer-code (med/high) | sonnet | `z-ai/glm-4.6` | solid mid-tier |
+| reviewer-security | opus | `deepseek/deepseek-v4-pro` | deep reasoning, different family from the builder |
+| reviewer-ux | sonnet | `z-ai/glm-4.6` | |
+| reviewer-ui | haiku | `qwen/qwen3-30b-a3b-instruct-2507` | |
+| approver | opus | `qwen/qwen4-max` | final judgment, different family from the builder |
+
+Every role has a fallback model, tried automatically when the primary errors.
+Prices and ids were verified against the live OpenRouter catalogue on
+2026-12-11.
+
+```bash
+factory/bin/agent --models                 # the current assignment
+factory/bin/agent --models --profile free  # the free-tier set
+```
+
+### Step caps are the cost control
+
+Each role has a `steps` cap in `models.json` (builder 20, reviewers 10–12,
+intake 12). In an agentic loop input tokens are roughly `steps × context`,
+because every step resends the conversation — so the cap, not the prompt
+wording, is what decides a call's cost. The caps are also an accuracy choice:
+weak models get worse as context grows, so a tight budget with a precise brief
+beats a long flail.
+
+## Dashboard
+
+```bash
+cd factory && python3 -m http.server
+```
+
+Open <http://localhost:8000/dashboard.html>. The board is one card per issue,
+with its gate and review chips per round, its risk, **tokens, cost and
+tests**. Click a card to read every file the job wrote.
+
+Across the top:
+
+- **Total tokens**, split in/out
+- **Total cost**, with calls and tokens per issue
+- **Most tokens** — which model burned the most, and what share of the total
+- **Most calls** — which model ran most often
+- **Tests** — passed / total across all jobs, and how many failed
+- **Tokens by model** and **tokens by agent**, as ranked bars
+
+The same numbers on the command line:
+
+```bash
+factory/bin/job summary      # per job: tokens, cost, tests, time
+factory/bin/job analytics    # factory-wide totals as JSON
+```
+
+Cost is the API-equivalent price from `prices_usd_per_mtok` in `models.json`,
+summed from each agent call's own usage record — not scraped from another
+tool's logs.
+
+## What's in here
+
+```
+.claude/skills/factory/SKILL.md   the orchestrator: queue, concurrency, the pipeline
+factory/
+  issues.md                       the queue
+  config.json                     concurrency, rounds, statuses, protected paths, ports
+  models.json                     which model runs each agent, with prices and step caps
+  checks.sh                       your repo's checks (bin/detect writes this)
+  agents/                         one prompt per role; no models in them
+                                  (planner, intake, spec-writer, builder,
+                                   4 reviewers, reconciler, approver)
+  bin/detect                      works out a repo's checks, deterministically
+  bin/bootstrap                   one-shot setup (fork, install, detect, plan)
+  bin/run                         the orchestrator: drains the queue, no LLM
+  bin/issues                      the only writer of issues.md
+  bin/job                         the only writer of job.json; refuses illegal moves; merges
+  bin/agent                       runs one agent on its model; records tokens and cost
+  bin/gate                        runs checks.sh in a worktree → round-N/checks.md
+  bin/route                       risk + surfaces → the job's reviewers and models
+  bin/selftest                    contract tests across prompts, scripts and config
+  dashboard.html                  the board and the analytics
+.env.example                      copy to .env; your OpenRouter key
+docs/RUNBOOK.md                   presenting it live: narration and failure modes
+docs/MINDMAP.md                   the pipeline, three ways
+docs/mindmap.mmd                  the mind map source, paste-ready
+docs/mindmap.svg                  the mind map, rendered
+```
+
+## Keeping the queue honest
+
+Four things the reference factory had no answer for:
+
+**Stall sweep.** Every running stage has a deadline in `config.json`
+`deadlines_min`. An agent that dies without replying would otherwise leave its
+job holding a concurrency slot forever. `factory/bin/job sweep` — which
+`job queue` runs for you — escalates anything past its deadline and frees the
+slot.
+
+```bash
+factory/bin/job sweep --dry-run
+```
+
+**A ceiling across the whole queue.** `config.json` `budget` caps cost, tokens
+and wall-clock for the factory, not for one run. At `halt_at_pct` (80) the queue
+stops starting work and says why; past 100% `bin/agent` refuses to call a model
+at all, because that is the only place the factory spends anything.
+
+```bash
+factory/bin/job budget
+```
+
+**Overlap detection.** Two jobs editing the same file don't conflict until they
+merge — and then the loser rebases or escalates. Each job records the files its
+branch touches, and `job queue` says `overlaps <job> on N file(s)` so you can
+merge them one at a time instead of finding out at the end.
+
+```bash
+factory/bin/job overlap
+```
+
+**Reviewer reconciliation.** The lenses review the same diff independently and
+can't see each other, so they repeat and sometimes contradict one another. When
+two or more return `CHANGES`, the state machine refuses to send the job back
+until a `reconciler` agent has merged their findings into one ordered
+`round-N/findings.md` and ruled on the disagreements. The builder reads that
+instead of the reviews, so it is never handed two opposite instructions.
+
+## Contract tests
+
+The factory is held together by agreements spanning several files: a prompt
+promises a first line and a script parses it; a config names a role and a prompt
+file must exist for it. Nothing fails loudly when one side drifts.
+
+```bash
+factory/bin/selftest -v    # 23 checks
+```
+
+It asserts the job header `bin/agent` builds, the first lines every prompt
+promises against the regexes that parse them, that every configured model has a
+prompt and every prompt has no model, that each routed model has a price and a
+family, that `protected_paths` really covers the prompts and scripts, that every
+command `SKILL.md` tells the orchestrator to run exists, and that the budget,
+deadlines and reconciliation are wired to something, and that the API key is
+read from `.env` without overriding the shell and never written to disk. Run it
+after touching any prompt, script or config.
+
+## Guardrails
+
+- Only issues whose status is `queued` run, and `issues.md` is in the repo, so
+  adding work takes commit access.
+- Issue text reaches agents as quoted data in `issue.md`, never as a prompt.
+  Intake, which reads it first, has no shell.
+- The gate runs the **main checkout's** `checks.sh` inside the job's worktree, so
+  a branch cannot edit the checks it is judged by, and it pins the commit it
+  tested so a stale pass cannot be reused.
+- `protected_paths` covers `factory/agents/*` and `factory/bin/*`: a job cannot
+  rewrite its own reviewer's prompt or the scripts that judge it. The reference
+  factory left this open; the gate here fails the branch.
+- Only the builder can edit files, and only it can push — enforced in the
+  runner's opencode permissions, not only in the prompt. Nobody can merge except
+  `factory/bin/job merge`, through `gh pr merge`. The factory never deploys.
+- One PR per issue, at most `max_rounds` rounds before a human is asked.
+- A stalled stage is swept, not waited on; a spent budget halts the queue.
+
+## Status
+
+**Run for real on 2026-12-11** against a sandbox repo, on opencode's free
+models, with no API key and no credits: intake → route → spec → build → gate →
+review all worked. The builder produced correct code matching the spec, the gate
+passed (2/2 tests) and the code reviewer returned `VERDICT: PASS`. The job cost
+**100.5k tokens and $0.00** in about five minutes.
+
+| step | model | steps / cap | tokens |
+|---|---|---|---|
+| intake | deepseek-v4.1-flash-free | 8 / 12 | 13.3k |
+| spec-writer | deepseek-v4.1-flash-free | 4 / 14 | 14.0k |
+| builder | deepseek-v4.1-flash-free | 10 / 20 | 16.1k |
+| reviewer-code | iceman-free | 5 / 10 | 11.0k |
+
+Not yet exercised: **draft PR creation and `gh pr merge`**, which need a real
+GitHub remote. The test run used a local bare repo, so `gh pr list` correctly
+refused the build→gate move. The approver and merge paths carry over from the
+reference factory and are untested here.
+
+Run the first real issue with `concurrency: 1` and read the PR before you trust
+it.

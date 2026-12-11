@@ -1,0 +1,297 @@
+{
+  "_comment": [
+    "Every model assignment in the factory lives in this file. The agent prompts in",
+    "factory/agents/ carry no model frontmatter at all: an agent says what to do, this",
+    "file says who does it. Swap a model here and nothing else changes.",
+    "",
+    "The default provider is opencode's own, which is already authenticated and whose",
+    "`-free` models cost nothing. No API key, no credits. Switch to OpenRouter with",
+    "`--profile openrouter` (it needs OPENROUTER_API_KEY and a funded account).",
+    "",
+    "`steps` caps the agentic loop per call: input tokens are roughly steps x context,",
+    "and opencode's own base context is ~11k tokens per step, so these caps are the",
+    "single biggest cost control in the factory.",
+    "",
+    "Tool-use smoke-tested against every model below on 2026-12-11."
+  ],
+  "provider": {
+    "id": "opencode",
+    "name": "opencode (built-in, free tier)",
+    "runner": "opencode"
+  },
+  "agents": {
+    "planner": {
+      "primary": "deepseek-v4.1-flash-free",
+      "fallback": "subq-savant-1.4-free",
+      "steps": 18,
+      "temperature": 0.2,
+      "why": "Reads the problem statement and the codebase once, at the very start, and decides how the whole event's work is split. Worth more steps than intake."
+    },
+    "intake": {
+      "primary": "deepseek-v4.1-flash-free",
+      "fallback": "subq-savant-1.4-free",
+      "steps": 12,
+      "temperature": 0.2,
+      "why": "The hardest judgment in the factory and one short call per issue."
+    },
+    "spec-writer": {
+      "primary": "deepseek-v4.1-flash-free",
+      "fallback": "hy4-flash-free",
+      "steps": 14,
+      "temperature": 0.2,
+      "why": "Reads real code and writes testable acceptance criteria."
+    },
+    "builder": {
+      "primary": "deepseek-v4.1-flash-free",
+      "fallback": "hy4-flash-free",
+      "steps": 20,
+      "temperature": 0.1,
+      "why": "The only long agentic loop; deepseek is the strongest coding family here."
+    },
+    "reconciler": {
+      "primary": "hy4-flash-free",
+      "fallback": "muse-ember-1.1-free",
+      "steps": 8,
+      "temperature": 0.1,
+      "why": "Rules between lenses. Must differ in family from the reviewers it judges."
+    },
+    "approver": {
+      "primary": "muse-ember-1.1-free",
+      "fallback": "subq-savant-1.4-free",
+      "steps": 12,
+      "temperature": 0.2,
+      "why": "Final judgment, and a different family from the builder."
+    }
+  },
+  "routing": {
+    "low": {
+      "code": "iceman-free"
+    },
+    "medium": {
+      "code": "subq-savant-1.4-free"
+    },
+    "high": {
+      "code": "subq-savant-1.4-free"
+    }
+  },
+  "surface_reviewers": {
+    "ui": {
+      "ux": "hy4-flash-free",
+      "ui": "iceman-free"
+    },
+    "security": {
+      "security": "subq-savant-1.4-free"
+    }
+  },
+  "reviewer_steps": {
+    "code": 10,
+    "security": 12,
+    "ux": 12,
+    "ui": 10
+  },
+  "families": {
+    "deepseek-v4.1-flash-free": "deepseek",
+    "hy4-flash-free": "tencent",
+    "iceman-free": "iceman",
+    "subq-savant-1.4-free": "subq",
+    "muse-ember-1.1-free": "meta",
+    "nemotron-3.5-lightning-free": "nvidia",
+    "mimo-v2.6-flash-free": "xiaomi",
+    "seaglass-alpha-free": "seaglass"
+  },
+  "prices_usd_per_mtok": {
+    "deepseek-v4.1-flash-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "hy4-flash-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "iceman-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "subq-savant-1.4-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "muse-ember-1.1-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "nemotron-3.5-lightning-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "mimo-v2.6-flash-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "seaglass-alpha-free": {
+      "input": 0.0,
+      "output": 0.0
+    }
+  },
+  "limits": {
+    "call_timeout_s": 900,
+    "max_retries_on_error": 2,
+    "backoff_s": [
+      10,
+      30
+    ]
+  },
+  "profiles": {
+    "_comment": "Swap a whole model set with `bin/agent --profile <name>` or `bin/run --profile <name>`. `openrouter` needs OPENROUTER_API_KEY and a funded account; a free-tier key fails with HTTP 402 on the first call.",
+    "openrouter": {
+      "provider": {
+        "id": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "runner": "opencode"
+      },
+      "agents": {
+        "planner": {
+          "primary": "z-ai/glm-5.4",
+          "fallback": "deepseek/deepseek-v4-pro",
+          "steps": 18,
+          "temperature": 0.2
+        },
+        "intake": {
+          "primary": "qwen/qwen3.8-max-prime",
+          "fallback": "z-ai/glm-5.4",
+          "steps": 12,
+          "temperature": 0.2,
+          "replaces": "fable",
+          "why": "The hardest judgment in the factory and the cheapest to run: one short call per issue, no shell. Top-tier open reasoning earns its price here."
+        },
+        "spec-writer": {
+          "primary": "z-ai/glm-5.4",
+          "fallback": "deepseek/deepseek-v4-pro",
+          "steps": 14,
+          "temperature": 0.2,
+          "replaces": "opus",
+          "why": "Reads real code and writes testable acceptance criteria. Needs comprehension over raw coding skill."
+        },
+        "builder": {
+          "primary": "moonshotai/kimi-k2.7-code",
+          "fallback": "qwen/qwen3-coder-next",
+          "steps": 20,
+          "temperature": 0.1,
+          "replaces": "opus",
+          "why": "The only long agentic loop in the pipeline. A coding/tool-use specialist beats a generalist of the same price here."
+        },
+        "approver": {
+          "primary": "qwen/qwen4-max",
+          "fallback": "z-ai/glm-5.4",
+          "steps": 12,
+          "temperature": 0.2,
+          "replaces": "opus",
+          "why": "Final judgment before a real merge, and a different family from the builder so it does not inherit its blind spots."
+        },
+        "reconciler": {
+          "primary": "z-ai/glm-4.6",
+          "fallback": "minimax/minimax-m2.7",
+          "steps": 8,
+          "temperature": 0.1,
+          "replaces": "\u2014",
+          "why": "Only runs when two or more lenses disagree. Reading reviews and ruling between them is short work, so a mid-tier model is enough; it must differ in family from the reviewers it is judging."
+        }
+      },
+      "routing": {
+        "low": {
+          "code": "qwen/qwen3-30b-a3b-instruct-2507"
+        },
+        "medium": {
+          "code": "z-ai/glm-4.6"
+        },
+        "high": {
+          "code": "z-ai/glm-4.6"
+        }
+      },
+      "surface_reviewers": {
+        "ui": {
+          "ux": "z-ai/glm-4.6",
+          "ui": "qwen/qwen3-30b-a3b-instruct-2507"
+        },
+        "security": {
+          "security": "deepseek/deepseek-v4-pro"
+        }
+      },
+      "prices_usd_per_mtok": {
+        "qwen/qwen3.8-max-prime": {
+          "input": 4.0,
+          "output": 12.0
+        },
+        "qwen/qwen4-max": {
+          "input": 1.425,
+          "output": 4.275
+        },
+        "qwen/qwen3-coder-next": {
+          "input": 0.12,
+          "output": 0.8
+        },
+        "qwen/qwen3-30b-a3b-instruct-2507": {
+          "input": 0.1,
+          "output": 0.3
+        },
+        "z-ai/glm-5.4": {
+          "input": 1.4,
+          "output": 4.4
+        },
+        "z-ai/glm-4.6": {
+          "input": 0.5,
+          "output": 2.0
+        },
+        "z-ai/glm-5.3-flash": {
+          "input": 0.105,
+          "output": 0.34
+        },
+        "deepseek/deepseek-v4-pro": {
+          "input": 0.735,
+          "output": 1.509
+        },
+        "moonshotai/kimi-k2.7-code": {
+          "input": 0.63,
+          "output": 3.5
+        },
+        "minimax/minimax-m2.7": {
+          "input": 0.6,
+          "output": 1.8
+        },
+        "openai/gpt-oss-120b": {
+          "input": 0.09,
+          "output": 0.36
+        },
+        "nvidia/nemotron-3-ultra-550b-a55b:free": {
+          "input": 0.0,
+          "output": 0.0
+        },
+        "nvidia/nemotron-3.5-lightning:free": {
+          "input": 0.0,
+          "output": 0.0
+        },
+        "meta/muse-ember-1.1:free": {
+          "input": 0.0,
+          "output": 0.0
+        }
+      },
+      "families": {
+        "qwen/qwen3.8-max-prime": "qwen",
+        "qwen/qwen4-max": "qwen",
+        "qwen/qwen3-coder-next": "qwen",
+        "qwen/qwen3-30b-a3b-instruct-2507": "qwen",
+        "z-ai/glm-5.4": "zai",
+        "z-ai/glm-4.6": "zai",
+        "z-ai/glm-5.3-flash": "zai",
+        "deepseek/deepseek-v4-pro": "deepseek",
+        "moonshotai/kimi-k2.7-code": "moonshot",
+        "minimax/minimax-m2.7": "minimax",
+        "openai/gpt-oss-120b": "gptoss",
+        "nvidia/nemotron-3-ultra-550b-a55b:free": "nvidia",
+        "nvidia/nemotron-3.5-lightning:free": "nvidia",
+        "meta/muse-ember-1.1:free": "meta"
+      }
+    }
+  }
+}

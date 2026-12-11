@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""Contract tests for the couplings nothing else checks.
+
+The factory is held together by agreements that live in several files at once:
+a prompt promises a first line, a script parses that first line; a config names
+a role, a prompt file has to exist for it; the gate protects paths that only
+matter if they are spelled the way the repo spells them. Nothing fails loudly
+when one side drifts — the factory just quietly stops working.
+
+The reference factory had the same couplings and asserted none of them. These
+are those assertions.
+
+Usage: selftest [-v]
+"""
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+AGENTS = FACTORY / "agents"
+BIN = FACTORY / "bin"
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+MODELS = json.loads((FACTORY / "models.json").read_text())
+SKILL = REPO / ".claude" / "skills" / "factory" / "SKILL.md"
+
+results = []
+
+
+def check(name):
+    def wrap(fn):
+        results.append((name, fn))
+        return fn
+    return wrap
+
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def flat(path):
+    """File text with runs of whitespace collapsed, so a check isn't fooled by
+    a phrase that happens to wrap across two lines."""
+    return re.sub(r"\s+", " ", read(path))
+
+
+# ---- The header every agent is given, and the cost record that depends on it
+
+
+@check("bin/agent writes the job header the agents' prompts describe")
+def _():
+    src = read(BIN / "agent")
+    assert 'f"Job: {job_id}. Job folder: {JOBS / job_id}/.' in src, \
+        "the header line in bin/agent changed; usage attribution and the prompts rely on it"
+    for field in ("Main checkout:", "Worktree:", "Branch:", "Base:", "Issue:"):
+        assert field in src, f"the job header no longer carries {field!r}"
+
+
+@check("every agent prompt is told where its one file goes")
+def _():
+    for path in sorted(AGENTS.glob("*.md")):
+        body = flat(path)
+        assert "exactly one file" in body, f"{path.name} doesn't promise to write exactly one file"
+        if path.stem == "planner":
+            # The planner runs before any job exists: it writes the queue itself.
+            assert "factory/issues.md" in body, "planner.md doesn't name issues.md as its one file"
+            continue
+        assert "job folder" in body.lower(), f"{path.name} never mentions the job folder"
+
+
+# ---- First lines: what each prompt promises vs what the scripts parse
+
+
+FIRST_LINES = {
+    "intake": (r"DECISION: ACCEPT \| NEEDS-INFO \| REJECT", ["ACCEPT", "NEEDS-INFO", "REJECT"]),
+    "builder": (r"STATUS: READY", ["READY", "BLOCKED"]),
+    "approver": (r"APPROVE \| ESCALATE", ["APPROVE", "ESCALATE"]),
+    "reviewer-code": (r"VERDICT: PASS \| CHANGES", ["PASS", "CHANGES"]),
+    "reviewer-security": (r"VERDICT: PASS \| CHANGES", ["PASS", "CHANGES"]),
+    "reviewer-ux": (r"VERDICT: PASS \| CHANGES", ["PASS", "CHANGES"]),
+    "reviewer-ui": (r"VERDICT: PASS \| CHANGES", ["PASS", "CHANGES"]),
+    "reconciler": (r"RECONCILED:", []),
+}
+
+
+@check("each agent prompt declares the first line its reader parses")
+def _():
+    for agent, (pattern, _words) in FIRST_LINES.items():
+        body = flat(AGENTS / f"{agent}.md")
+        assert re.search(pattern, body), \
+            f"{agent}.md no longer shows its first line as `{pattern}`"
+
+
+@check("bin/job parses exactly the verdicts the reviewers promise")
+def _():
+    src = read(BIN / "job")
+    assert r'r"VERDICT:\s*(PASS|CHANGES)"' in src, \
+        "the verdict regex in bin/job no longer matches the reviewers' promised first line"
+    assert 'first_line(d / "build.md")' in src and '"STATUS: READY"' in src, \
+        "bin/job no longer checks the builder's STATUS: READY first line"
+    for want in ("APPROVE", "ESCALATE"):
+        assert want in src, f"bin/job no longer knows about the approver's {want}"
+
+
+@check("bin/gate writes the GATE: line bin/job and the dashboard read")
+def _():
+    gate, job, dash = read(BIN / "gate"), read(BIN / "job"), read(FACTORY / "dashboard.html")
+    assert 'f"GATE: {verdict}\\nCOMMIT: {commit}' in gate, "gate's header format changed"
+    assert 'h.get("GATE") == "PASS"' in job, "bin/job no longer reads the gate's GATE: header"
+    assert 'h.get("COMMIT")' in job, "bin/job no longer pins the commit the gate tested"
+    assert "(?:VERDICT|GATE):" in dash, "the dashboard no longer parses GATE:/VERDICT: first lines"
+
+
+# ---- Roles: config, prompts and routing have to agree
+
+
+@check("every agent in models.json has a prompt, and every prompt has a model")
+def _():
+    configured = set(MODELS["agents"])
+    lenses = set(MODELS["reviewer_steps"])
+    prompts = {p.stem for p in AGENTS.glob("*.md")}
+    expected = configured | {f"reviewer-{lens}" for lens in lenses}
+    assert expected == prompts, (
+        f"models.json and factory/agents/ disagree: "
+        f"only in config {sorted(expected - prompts)}, only on disk {sorted(prompts - expected)}")
+
+
+@check("no agent prompt carries a model: models.json is the only place")
+def _():
+    for path in sorted(AGENTS.glob("*.md")):
+        head = read(path).split("---")[1]
+        assert not re.search(r"^model:", head, re.M), \
+            f"{path.name} has a model in its frontmatter; models belong in models.json"
+
+
+@check("every routed model has a price and a family, in its own profile's tables")
+def _():
+    def models_of(cfg):
+        used = {s["primary"] for s in cfg.get("agents", {}).values() if s.get("primary")}
+        used |= {s["fallback"] for s in cfg.get("agents", {}).values() if s.get("fallback")}
+        for key in ("routing", "surface_reviewers"):
+            for group in cfg.get(key, {}).values():
+                used |= set(group.values())
+        return used
+
+    # A profile may carry its own prices and families; it falls back to the
+    # top-level tables for anything it does not override.
+    configs = [("default", MODELS, MODELS)]
+    for name, prof in MODELS.get("profiles", {}).items():
+        if isinstance(prof, dict):
+            configs.append((name, prof, {**MODELS, **prof}))
+    for name, cfg, merged in configs:
+        used = models_of(cfg)
+        missing_price = sorted(m for m in used if m not in merged["prices_usd_per_mtok"])
+        missing_family = sorted(m for m in used if m not in merged["families"])
+        assert not missing_price, f"profile {name}: no price for {missing_price}"
+        assert not missing_family, f"profile {name}: no family for {missing_family}"
+
+
+@check("the reviewer lenses route's output can produce all have prompts and steps")
+def _():
+    lenses = set()
+    for group in MODELS["routing"].values():
+        lenses |= set(group)
+    for group in MODELS["surface_reviewers"].values():
+        lenses |= set(group)
+    for lens in sorted(lenses):
+        assert (AGENTS / f"reviewer-{lens}.md").exists(), f"no prompt for the {lens} lens"
+        assert lens in MODELS["reviewer_steps"], f"no steps cap for the {lens} lens"
+
+
+@check("every surface intake can emit is routable")
+def _():
+    body = flat(AGENTS / "intake.md")
+    declared = set(re.findall(r"`(ui|security)`", body))
+    assert declared <= set(MODELS["surface_reviewers"]), \
+        f"intake can emit surfaces with no reviewers: {sorted(declared - set(MODELS['surface_reviewers']))}"
+    risks = set(re.findall(r"`(low|medium|high)`", body))
+    assert risks <= set(MODELS["routing"]), \
+        f"intake can emit risks with no routing: {sorted(risks - set(MODELS['routing']))}"
+
+
+# ---- The factory's own files have to stay out of the jobs' reach
+
+
+@check("protected_paths covers the prompts, the scripts and the config")
+def _():
+    import fnmatch
+    patterns = CONFIG["protected_paths"]
+    must = ["factory/agents/intake.md", "factory/agents/reviewer-code.md",
+            "factory/bin/job", "factory/bin/gate", "factory/bin/agent",
+            "factory/config.json", "factory/models.json", "factory/checks.sh",
+            ".claude/skills/factory/SKILL.md"]
+    for path in must:
+        assert any(fnmatch.fnmatch(path, p) for p in patterns), \
+            f"{path} is not protected: a job could rewrite it and the gate would pass"
+
+
+@check("the gate still enforces protected_paths against the base branch")
+def _():
+    src = read(BIN / "gate")
+    assert 'CONFIG["protected_paths"]' in src, "the gate no longer reads protected_paths"
+    assert 'status.startswith("A")' in src, "the gate no longer allows added files"
+    assert "fnmatch.fnmatch(old, pattern)" in src, "the gate no longer matches the pre-rename path"
+
+
+# ---- The queue file and the statuses the scripts write
+
+
+@check("every status bin/job writes is one bin/issues accepts")
+def _():
+    valid = set(CONFIG["statuses"].values())
+    src = read(BIN / "job")
+    for key in re.findall(r'STATUS\["(\w+)"\]', src):
+        assert key in CONFIG["statuses"], f'bin/job writes STATUS["{key}"], which config.json lacks'
+    assert valid == set(CONFIG["statuses"].values())
+
+
+@check("issues.md parses and its statuses are all known")
+def _():
+    out = subprocess.run([str(BIN / "issues"), "list"], capture_output=True, text=True, cwd=REPO)
+    assert out.returncode == 0, f"issues list failed: {out.stderr.strip()}"
+    valid = set(CONFIG["statuses"].values())
+    for line in out.stdout.strip().splitlines():
+        _id, status, _title = line.split("\t", 2)
+        assert status in valid, f"issues.md has status {status!r}, not one of {sorted(valid)}"
+
+
+# ---- The orchestrator's instructions have to match the scripts it drives
+
+
+def drivers():
+    """Every file that tells something else how to drive the factory.
+
+    The opencode commands are the shipped interface. SKILL.md is the optional
+    Claude Code path: checked when present, not required.
+    """
+    out = [p for p in (REPO / ".opencode" / "command").glob("*.md")]
+    if SKILL.exists():
+        out.append(SKILL)
+    return out
+
+
+@check("the opencode commands are installed and name real scripts")
+def _():
+    cmd_dir = REPO / ".opencode" / "command"
+    names = {p.stem for p in cmd_dir.glob("*.md")} if cmd_dir.exists() else set()
+    assert {"factory", "factory-plan", "factory-status"} <= names, \
+        f"missing opencode commands: {sorted({'factory', 'factory-plan', 'factory-status'} - names)}"
+    for path in drivers():
+        text = read(path)
+        for script in re.findall(r"factory/bin/(\w+)", text):
+            assert (BIN / script).exists(), f"{path.name} calls factory/bin/{script}, which doesn't exist"
+        for sub in re.findall(r"factory/bin/job (\w+)", text):
+            assert f'cmd == "{sub}"' in read(BIN / "job"), \
+                f"{path.name} calls `job {sub}`, which bin/job lacks"
+
+
+@check("every driver names only roles bin/agent can resolve")
+def _():
+    known = set(MODELS["agents"]) | set(MODELS["reviewer_steps"]) | {"<lens>", "<role>"}
+    for path in drivers():
+        for role in re.findall(r"factory/bin/agent ([\w<>-]+)", read(path)):
+            if role.startswith("--"):
+                continue
+            assert role in known, f"{path.name} calls `agent {role}`, which models.json can't resolve"
+
+
+# ---- Budget and deadlines are wired to something
+
+
+@check("every running stage has a deadline, and the sweep uses them")
+def _():
+    src = read(BIN / "job")
+    running = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
+    have = set(CONFIG["deadlines_min"]) - {"_comment"}
+    assert running <= have, f"no stall deadline for: {sorted(running - have)}"
+    assert "def cmd_sweep" in src and 'DEADLINES.get(job["stage"]' in src, \
+        "the sweep no longer reads the deadlines"
+
+
+@check("the budget ceiling is checked where models are actually called")
+def _():
+    assert "def check_budget" in read(BIN / "agent"), "bin/agent no longer checks the budget"
+    assert "check_budget()" in read(BIN / "agent"), "bin/agent never calls check_budget"
+    for key in ("max_usd", "max_tokens", "max_minutes", "halt_at_pct"):
+        assert key in CONFIG["budget"], f"config.json budget lacks {key}"
+
+
+@check("reviewer reconciliation is required before a multi-lens round goes back to the builder")
+def _():
+    src = read(BIN / "job")
+    assert "findings.md" in src, "bin/job doesn't know about the reconciled findings file"
+    assert "needs_reconcile" in src, "bin/job no longer flags rounds that need reconciling"
+    assert "findings.md" in read(AGENTS / "reconciler.md"), \
+        "the reconciler prompt no longer names findings.md"
+    assert "findings.md" in read(AGENTS / "builder.md"), \
+        "the builder was never told to read the reconciled findings"
+
+
+@check("the api key is read from .env without overriding the shell, and never written to disk")
+def _():
+    src = read(BIN / "agent")
+    assert "def load_dotenv" in src and "load_dotenv()" in src, \
+        "bin/agent no longer reads .env"
+    assert "if key in os.environ:" in src, \
+        "bin/agent would let .env override an exported value; the shell must win"
+    assert '"{env:" + provider_cfg["api_key_env"] + "}"' in src, \
+        "bin/agent writes the key into opencode.json instead of the {env:...} placeholder"
+    root = Path(REPO)
+    ignored = read(root / ".gitignore").split()
+    assert ".env" in ignored, ".env is not gitignored"
+    assert ".env.example" not in ignored, ".env.example should be committed"
+    assert (root / ".env.example").exists(), "no .env.example to copy from"
+    example = read(root / ".env.example")
+    # The default provider is opencode's own and needs no key; the profiles that
+    # do need one declare the variable they read.
+    keyed = [MODELS["provider"]] + [pr["provider"] for pr in MODELS.get("profiles", {}).values()
+                                    if isinstance(pr, dict) and isinstance(pr.get("provider"), dict)]
+    key_env = next((pr["api_key_env"] for pr in keyed if pr.get("api_key_env")), None)
+    if key_env is None:
+        return                       # nothing in this config ever needs a key
+    assert key_env in example, f".env.example doesn't mention {key_env}"
+    secret = re.search(rf"^{key_env}=(.+)$", example, re.M)
+    assert not secret or len(secret.group(1).strip()) < 20, \
+        ".env.example looks like it contains a real key"
+
+
+@check("the step cap in models.json reaches the generated opencode agent file")
+def _():
+    src = read(BIN / "agent")
+    assert '"steps": steps' in src, \
+        "bin/agent resolves a step cap but never writes it into the agent frontmatter"
+    assert "def limits_for" in src, "bin/agent has no per-agent steps/temperature lookup"
+    assert "def yaml_block" in src, \
+        "bin/agent builds frontmatter from a JSON dump; its trailing commas are not YAML"
+    for agent in MODELS["agents"]:
+        assert "steps" in MODELS["agents"][agent], f"{agent} has no steps cap in models.json"
+
+
+@check("bin/run drives every stage the state machine can be in")
+def _():
+    job, run = read(BIN / "job"), read(BIN / "run")
+    trans = re.search(r"TRANSITIONS = \{(.*?)\n\}", job, re.S).group(1)
+    stages = set(re.findall(r'"([a-z-]+)":', trans)) - {"needs-info", "needs-human"}
+    block = re.search(r"STAGES = \{(.*?)\n\}", run, re.S).group(1)
+    driven = set(re.findall(r'"([a-z-]+)": do_', block))
+    assert stages <= driven, f"bin/run cannot drive: {sorted(stages - driven)}"
+
+
+@check("the factory runs without Claude Code: no Anthropic model or endpoint anywhere")
+def _():
+    # selftest itself names the forbidden strings, because it is what forbids them.
+    for path in [*AGENTS.glob("*.md"), *(p for p in BIN.glob("*") if p.name != "selftest"),
+                 FACTORY / "models.json", FACTORY / "config.json"]:
+        text = read(path)
+        for bad in ("api.anthropic.com", "@anthropic-ai", "ANTHROPIC_API_KEY"):
+            assert bad not in text, f"{path.name} references {bad}"
+        for bad in ("claude-opus", "claude-sonnet", "claude-haiku", "claude-fable"):
+            assert bad not in text, f"{path.name} names the Anthropic model {bad}"
+    used = {s["primary"] for s in MODELS["agents"].values()}
+    for model in used:
+        assert "claude" not in model, f"models.json routes an agent to {model}"
+
+
+@check("the house skills are installable and the agents that need them know")
+def _():
+    skills = FACTORY / "skills"
+    assert skills.is_dir(), "factory/skills/ is missing"
+    for name in ("potato", "sunset-ui"):
+        md = skills / name / "SKILL.md"
+        assert md.exists(), f"no factory/skills/{name}/SKILL.md"
+        head = read(md).split("---")[1]
+        assert re.search(r"^name:\s*" + re.escape(name), head, re.M), \
+            f"{name}/SKILL.md frontmatter name does not match its directory"
+        assert re.search(r"^description:\s*\S", head, re.M), \
+            f"{name}/SKILL.md has no description — opencode shows only this until it is invoked"
+    # The agents that write or judge UI, auth and code must be told these exist,
+    # or they are installed and never used.
+    for agent in ("builder", "spec-writer", "planner", "reviewer-ui", "reviewer-ux",
+                  "reviewer-security", "reviewer-code"):
+        body = read(AGENTS / f"{agent}.md")
+        assert "## House skills" in body, f"{agent}.md never mentions the house skills"
+        if agent == "builder":
+            # The builder must be pointed at them while it is deciding what to
+            # read, not after it has started writing code.
+            read_first = body.split("## Read first", 1)[1].split("## Build", 1)[0]
+            assert "house skills" in read_first.lower(), \
+                "builder.md mentions the house skills only after `## Build`; it needs them earlier"
+        for name in ("potato", "sunset-ui"):
+            assert name in body, f"{agent}.md does not name the {name} skill"
+
+
+@check("install.sh ships the house skills and keeps them out of the repo")
+def _():
+    sh = read(REPO / "install.sh")
+    assert "factory/skills" in sh, "install.sh never installs the house skills"
+    assert ".opencode/skill" in sh, "install.sh does not put them where opencode looks"
+    # Deliberate: the house skills are committed into the problem repo, because
+    # both it and this factory are Coditas-only. Guard the choice so it is not
+    # reversed by accident in either direction.
+    ignores = re.search(r"IGNORES=\((.*?)\n\)", sh, re.S).group(1)
+    assert ".opencode/skill" not in ignores, \
+        "install.sh ignores the house skills; they are meant to be committed"
+
+
+def main(verbose):
+    failed = 0
+    for name, fn in results:
+        try:
+            fn()
+            if verbose:
+                print(f"  ok    {name}")
+        except AssertionError as e:
+            failed += 1
+            print(f"  FAIL  {name}\n        {e}")
+        except Exception as e:  # a broken test is a failure too
+            failed += 1
+            print(f"  ERROR {name}\n        {type(e).__name__}: {e}")
+    print(f"{len(results) - failed}/{len(results)} contract checks passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main("-v" in sys.argv))

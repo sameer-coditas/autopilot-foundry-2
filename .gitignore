@@ -1,0 +1,8 @@
+/factory/jobs/
+/.worktrees/
+/.factory-runtime/
+/.opencode/
+__pycache__/
+/factory/.issues.lock
+.env
+.DS_Store

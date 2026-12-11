@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Run one factory agent on an open-weight model through opencode.
+
+Usage:
+  agent <role> <job-id> [--round N] [--port P] [--profile <name>] [-- <extra prompt>]
+  agent --models [--profile <name>]     print the resolved model for every role
+
+`role` is an agent in factory/agents/ (intake, spec-writer, builder, approver) or
+a reviewer lens (code, security, ux, ui), whose model comes from the job's routing.
+
+The agent prompts carry no model: this script resolves one from factory/models.json,
+runs `opencode run --format json`, and appends what the call cost to
+factory/jobs/<job-id>/usage.jsonl. That file is what the dashboard's token and cost
+analytics are built from.
+
+opencode runs with the main checkout as its directory, so an agent can reach both
+the job's worktree and its job folder. Read-only roles are denied `edit` at the
+runtime level rather than only in their prompt.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+JOBS = FACTORY / "jobs"
+AGENTS = FACTORY / "agents"
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+MODELS = json.loads((FACTORY / "models.json").read_text())
+
+REVIEW_LENSES = {"code", "security", "ux", "ui"}
+# opencode ships its own authenticated provider with free models. Any other
+# provider id means an OpenAI-compatible endpoint we configure and key ourselves.
+BUILTIN_PROVIDER = "opencode"
+READ_ONLY = {"intake", "spec-writer", "approver", "reconciler", "reviewer-code",
+             "reviewer-security", "reviewer-ux", "reviewer-ui"}
+
+
+
+def die(msg):
+    print(f"agent: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def load_dotenv(path=None):
+    """Read <repo>/.env into the environment, without overriding what is already set.
+
+    The shell always wins, so `OPENROUTER_API_KEY=... factory/bin/agent ...` still
+    overrides the file for one call. Values are never printed: a key that reaches
+    a log is a key you have to rotate.
+
+    Accepts `KEY=value`, `export KEY=value`, `#` comments and blank lines, and
+    strips one layer of matching quotes.
+    """
+    path = Path(path or REPO / ".env")
+    if not path.is_file():
+        return []
+    loaded = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        line = line.removeprefix("export ").lstrip()
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not key or not key.replace("_", "").isalnum():
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key in os.environ:      # already exported: the shell wins
+            continue
+        os.environ[key] = value
+        loaded.append(key)
+    return loaded
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def profile(name):
+    """models.json, with a named profile's overrides merged over it."""
+    cfg = json.loads(json.dumps(MODELS))
+    if not name:
+        return cfg
+    prof = cfg.get("profiles", {}).get(name)
+    if prof is None:
+        die(f"no profile {name!r} in models.json (have: {', '.join(k for k in cfg.get('profiles', {}) if k != '_comment')})")
+    for key in ("agents", "routing", "surface_reviewers"):
+        for slot, value in prof.get(key, {}).items():
+            cfg[key].setdefault(slot, {})
+            cfg[key][slot].update(value) if isinstance(value, dict) else None
+    return cfg
+
+
+def agent_name(role):
+    return f"reviewer-{role}" if role in REVIEW_LENSES else role
+
+
+def resolve(role, job, cfg):
+    """(primary, fallback, steps, temperature) for a role.
+
+    Reviewer models come from the job's own routing, recorded by factory/bin/route,
+    so a job keeps the models it was routed to even if the config changes mid-run.
+    """
+    if role in REVIEW_LENSES:
+        routed = ((job or {}).get("agents") or {}).get("reviewers", {})
+        model = routed.get(role)
+        if not model:
+            die(f"job has no routed model for the {role} reviewer; run factory/bin/route first")
+        steps = cfg.get("reviewer_steps", {}).get(role, 12)
+        return model, None, steps, 0.1
+    spec = cfg["agents"].get(role)
+    if not spec:
+        die(f"no agent {role!r} in models.json (have: {', '.join(cfg['agents'])})")
+    return spec["primary"], spec.get("fallback"), spec.get("steps", 15), spec.get("temperature", 0.1)
+
+
+# ---- opencode workspace ----------------------------------------------------
+
+
+def permission_for(name):
+    """Runtime permissions. Only the builder may edit; nobody may push, commit or merge
+    outside what the factory's own scripts do."""
+    bash = {
+        "*": "allow",
+        "git push*": "deny", "git * push*": "deny",
+        "git merge*": "deny", "git * merge*": "deny",
+        "git rebase*": "deny", "git reset*": "deny",
+        "gh pr merge*": "deny", "gh pr ready*": "deny",
+        "rm -rf /*": "deny", "sudo *": "deny",
+    }
+    if name == "builder":
+        # The builder is the one agent that commits and pushes its own branch.
+        bash.pop("git push*"), bash.pop("git * push*")
+        return {"edit": "allow", "bash": bash, "webfetch": "deny", "websearch": "deny",
+                "external_directory": "deny", "question": "deny"}
+    return {"edit": "deny", "bash": bash, "webfetch": "deny", "websearch": "deny",
+            "external_directory": "deny", "question": "deny"}
+
+
+def install_runtime(cfg, models_used):
+    """Write <repo>/.factory-runtime/opencode.json and .opencode/agent/*.md.
+
+    Regenerated on every call so a models.json edit takes effect at once.
+    """
+    runtime = REPO / ".factory-runtime"
+    (runtime).mkdir(exist_ok=True)
+    provider_cfg = cfg["provider"]
+    config = {"$schema": "https://opencode.ai/config.json",
+              "autoupdate": False, "share": "disabled"}
+    if provider_cfg["id"] != BUILTIN_PROVIDER:
+        # An OpenAI-compatible endpoint of our own: declare it and its models.
+        # The key is referenced as a placeholder, never written to this file.
+        config["provider"] = {
+            provider_cfg["id"]: {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": provider_cfg.get("name", provider_cfg["id"]),
+                "options": {"baseURL": provider_cfg["base_url"],
+                            "apiKey": "{env:" + provider_cfg["api_key_env"] + "}"},
+                "models": {m: {"name": m} for m in sorted(models_used)},
+            }
+        }
+    (runtime / "opencode.json").write_text(json.dumps(config, indent=2) + "\n")
+
+    agent_dir = REPO / ".opencode" / "agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    for src in sorted(AGENTS.glob("*.md")):
+        body = src.read_text()
+        # The prompts carry no model and no tool list: this runner owns both.
+        body = re.sub(r"\A---\n.*?\n---\n", "", body, flags=re.S)
+        steps, temperature = limits_for(src.stem, cfg)
+        front = {"description": f"factory {src.stem}", "mode": "primary",
+                 # `steps` caps the agentic loop. Input tokens are roughly
+                 # steps x context, so this is the factory's main cost control
+                 # and it has to reach opencode, not just sit in models.json.
+                 "steps": steps, "temperature": temperature,
+                 "permission": permission_for(src.stem)}
+        (agent_dir / src.name).write_text(
+            "---\n" + yaml_block(front) + "---\n" + body.strip() + "\n")
+    return runtime
+
+
+def limits_for(agent, cfg):
+    """(steps, temperature) for an agent file's name, from models.json."""
+    if agent.startswith("reviewer-"):
+        lens = agent.removeprefix("reviewer-")
+        return cfg.get("reviewer_steps", {}).get(lens, 12), 0.1
+    spec = cfg["agents"].get(agent, {})
+    return spec.get("steps", 15), spec.get("temperature", 0.1)
+
+
+def yaml_block(data, indent=0):
+    """Minimal YAML for the frontmatter shapes we write (no trailing commas,
+    which a JSON dump would leave behind and YAML would reject)."""
+    pad = "  " * indent
+    out = []
+    for key, value in data.items():
+        if isinstance(value, dict):
+            out.append(f"{pad}{key}:\n" + yaml_block(value, indent + 1))
+        elif isinstance(value, bool):
+            out.append(f"{pad}{key}: {str(value).lower()}\n")
+        elif isinstance(value, (int, float)):
+            out.append(f"{pad}{key}: {value}\n")
+        else:
+            out.append(f'{pad}"{key}": "{value}"\n' if not str(key).isidentifier()
+                       else f'{pad}{key}: "{value}"\n')
+    return "".join(out)
+
+
+def all_models(cfg):
+    out = set()
+    for spec in cfg["agents"].values():
+        out.add(spec["primary"])
+        if spec.get("fallback"):
+            out.add(spec["fallback"])
+    for table in (cfg["routing"], cfg["surface_reviewers"]):
+        for group in table.values():
+            out.update(group.values())
+    return out
+
+
+# ---- running ---------------------------------------------------------------
+
+
+def parse_stream(stdout):
+    """`opencode run --format json`: token usage is on every step_finish."""
+    out = {"tokens_in": 0, "tokens_out": 0, "tokens_reasoning": 0, "steps": 0,
+           "tool_calls": 0, "final_text": "", "error": None}
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get("type")
+        part = event.get("part") if isinstance(event.get("part"), dict) else event
+        if kind == "step_finish":
+            tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+            out["tokens_in"] += int(tokens.get("input") or 0)
+            out["tokens_out"] += int(tokens.get("output") or 0)
+            out["tokens_reasoning"] += int(tokens.get("reasoning") or 0)
+            out["steps"] += 1
+        elif kind == "tool_use":
+            out["tool_calls"] += 1
+        elif kind == "text":
+            out["final_text"] += part.get("text") or ""
+        elif kind == "error":
+            err = event.get("error") if isinstance(event.get("error"), dict) else {}
+            data = err.get("data") if isinstance(err.get("data"), dict) else {}
+            out["error"] = (data.get("message") or err.get("name")
+                            or part.get("message") or "error")
+    return out
+
+
+def price(model, tokens_in, tokens_out, cfg):
+    p = cfg["prices_usd_per_mtok"].get(model)
+    if p is None:
+        # An unpriced model must not break the run: count it at zero and say so.
+        print(f"agent: no price for {model} in models.json; counting it as $0", file=sys.stderr)
+        return 0.0
+    return round((tokens_in * p["input"] + tokens_out * p["output"]) / 1e6, 6)
+
+
+def record(job_id, entry):
+    path = JOBS / job_id / "usage.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def header(job, job_id, extra, round_n, port):
+    """The prompt header every agent gets, matching the agents' own expectations."""
+    line = (f"Job: {job_id}. Job folder: {JOBS / job_id}/. Main checkout: {REPO}. "
+            f"Worktree: {job.get('worktree', '-')}. Branch: {job.get('branch', '-')}. "
+            f"Base: origin/{CONFIG['base_branch']}. Issue: #{job.get('issue', '-')}.")
+    if round_n:
+        line += f" Round {round_n}."
+    if port:
+        line += f" Port: {port}."
+    return line + ("\n\n" + extra if extra else "")
+
+
+def run_once(role, model, steps, temperature, prompt, runtime, cfg, timeout):
+    env = dict(os.environ)
+    env["OPENCODE_CONFIG"] = str(runtime / "opencode.json")
+    # Our own machines' Claude skills must never leak into a factory call's context.
+    env["OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"] = "1"
+    env["OPENCODE_DISABLE_EXTERNAL_SKILLS"] = "1"
+    key_env = cfg["provider"].get("api_key_env")
+    if key_env and not env.get(key_env):
+        die(f"{key_env} is not set. Put it in {REPO / '.env'} as\n"
+            f"  {key_env}=sk-or-v1-...\n"
+            f"or export it in your shell.")
+    cmd = ["opencode", "run", "--dir", str(REPO), "--agent", agent_name(role),
+           "--model", f"{cfg['provider']['id']}/{model}", "--format", "json", "--auto", prompt]
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL, env=env)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"timed out after {timeout}s", "tokens_in": 0, "tokens_out": 0,
+                "tokens_reasoning": 0, "steps": 0, "tool_calls": 0, "final_text": "",
+                "duration_ms": int(timeout * 1000)}
+    parsed = parse_stream(proc.stdout)
+    parsed["duration_ms"] = int((time.monotonic() - start) * 1000)
+    parsed["ok"] = proc.returncode == 0 and not parsed["error"]
+    if not parsed["ok"] and not parsed["error"]:
+        parsed["error"] = (proc.stderr or proc.stdout or "opencode failed").strip()[-400:]
+    return parsed
+
+
+def check_budget():
+    """Refuse to call a model once the factory-wide ceiling is spent.
+
+    config.json `budget` is a ceiling across the whole queue, not one run. The
+    queue stops starting work at `halt_at_pct`; this is the hard stop, and it is
+    here because this is the only place the factory spends anything.
+    """
+    res = subprocess.run([str(FACTORY / "bin" / "job"), "budget"],
+                         capture_output=True, text=True)
+    if "status: over" in res.stdout:
+        die("the factory's budget ceiling is spent:\n  "
+            + "\n  ".join(res.stdout.strip().splitlines())
+            + "\n  raise `budget` in factory/config.json to continue")
+
+
+def main(argv):
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return
+    load_dotenv()
+    prof = None
+    if "--profile" in argv:
+        i = argv.index("--profile")
+        prof = argv[i + 1]
+        del argv[i:i + 2]
+    cfg = profile(prof)
+
+    if argv[0] == "--models":
+        for role, spec in cfg["agents"].items():
+            print(f"{role:12} {spec['primary']}" + (f"  (fallback {spec['fallback']})" if spec.get("fallback") else ""))
+        for risk, group in cfg["routing"].items():
+            for lens, model in group.items():
+                print(f"{('review-' + lens + '/' + risk):22} {model}")
+        for surface, group in cfg["surface_reviewers"].items():
+            for lens, model in group.items():
+                print(f"{('review-' + lens):12} {model}")
+        return
+
+    if len(argv) < 2:
+        die("usage: agent <role> <job-id> [--round N] [--port P] [-- <extra prompt>]")
+    role, job_id = argv[0], argv[1]
+    rest = argv[2:]
+    round_n = port = None
+    if "--round" in rest:
+        i = rest.index("--round"); round_n = rest[i + 1]; del rest[i:i + 2]
+    if "--port" in rest:
+        i = rest.index("--port"); port = rest[i + 1]; del rest[i:i + 2]
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    extra = " ".join(rest)
+
+    check_budget()
+    job_path = JOBS / job_id / "job.json"
+    job = json.loads(job_path.read_text()) if job_path.exists() else {}
+    model, fallback, steps, temperature = resolve(role, job, cfg)
+    runtime = install_runtime(cfg, all_models(cfg))
+    prompt = header(job, job_id, extra, round_n, port)
+
+    logs = JOBS / job_id / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    seq = len(list(logs.glob("*.prompt.md"))) + 1
+    (logs / f"{seq:03d}-{role}.prompt.md").write_text(prompt + "\n")
+
+    timeout = cfg["limits"]["call_timeout_s"]
+    attempts = [model] + ([fallback] if fallback else [])
+    backoff = cfg["limits"].get("backoff_s", [10, 30])
+    result = None
+    for n, candidate in enumerate(attempts):
+        result = run_once(role, candidate, steps, temperature, prompt, runtime, cfg, timeout)
+        record(job_id, {
+            "ts": now(), "job": job_id, "role": role, "agent": agent_name(role),
+            "model": candidate, "round": int(round_n) if round_n else None,
+            "tokens_in": result["tokens_in"], "tokens_out": result["tokens_out"],
+            "tokens_reasoning": result["tokens_reasoning"],
+            "tokens_total": result["tokens_in"] + result["tokens_out"],
+            "cost_usd": price(candidate, result["tokens_in"], result["tokens_out"], cfg),
+            "steps": result["steps"], "step_cap": steps, "tool_calls": result["tool_calls"],
+            "duration_ms": result["duration_ms"], "ok": result["ok"],
+            "error": result.get("error"),
+        })
+        if result["ok"]:
+            model = candidate
+            break
+        print(f"agent: {role} on {candidate} failed: {result.get('error')}", file=sys.stderr)
+        if n < len(attempts) - 1:
+            time.sleep(backoff[min(n, len(backoff) - 1)])
+
+    subprocess.run([str(FACTORY / "bin" / "job"), "sync", job_id], capture_output=True)
+    if not result["ok"]:
+        die(f"{role} failed on every model ({', '.join(attempts)})")
+    reply = (result["final_text"] or "").strip().splitlines()
+    print(reply[-1] if reply else f"{role}: no reply")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

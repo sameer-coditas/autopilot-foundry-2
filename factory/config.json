@@ -1,0 +1,54 @@
+{
+  "concurrency": 3,
+  "max_rounds": 3,
+  "base_branch": "main",
+  "merge_method": "merge",
+  "issues_file": "factory/issues.md",
+  "statuses": {
+    "queue": "queued",
+    "needs_info": "needs-info",
+    "needs_human": "needs-human",
+    "merged": "done",
+    "rejected": "rejected"
+  },
+  "protected_paths": [
+    "factory/checks.sh",
+    "factory/config.json",
+    "factory/models.json",
+    "factory/agents/**",
+    "factory/bin/**",
+    "factory/dashboard.html",
+    ".claude/**",
+    "standards/**"
+  ],
+  "ports": {
+    "base": 5100,
+    "step": 10
+  },
+  "test_report": {
+    "patterns": [
+      "(?P<passed>\\d+) passed(?:.*?(?P<failed>\\d+) failed)?",
+      "Tests:\\s+(?:(?P<failed>\\d+) failed,\\s+)?(?P<passed>\\d+) passed,\\s+(?P<total>\\d+) total",
+      "OK \\((?P<passed>\\d+) tests?\\)",
+      "FAILED \\(failures=(?P<failed>\\d+)\\)",
+      "ok\\s+\\S+\\s+[\\d.]+s"
+    ]
+  },
+  "deadlines_min": {
+    "_comment": "A job whose stage is older than this is stalled: `job sweep` escalates it and frees its concurrency slot. 0 disables the deadline for that stage.",
+    "intake": 15,
+    "spec": 20,
+    "build": 45,
+    "gate": 15,
+    "review": 30,
+    "approve": 20,
+    "merging": 15
+  },
+  "budget": {
+    "_comment": "Ceilings across the whole queue, not one run. 0 means unlimited. At `halt_at_pct` the factory stops starting work and reports; past 100% `bin/agent` refuses to call a model at all.",
+    "max_usd": 25.0,
+    "max_tokens": 0,
+    "max_minutes": 0,
+    "halt_at_pct": 80
+  }
+}

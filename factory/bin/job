@@ -1,0 +1,998 @@
+#!/usr/bin/env python3
+"""The only writer of factory/jobs/<job-id>/job.json.
+
+Every stage change goes through `advance`, which checks the files that justify
+it and refuses anything else. The side effects that belong to a transition (the
+issue's status and comments in factory/issues.md, the worktree, the pull request,
+the merge) happen here too, so the orchestrator never improvises them.
+
+The queue is factory/issues.md, read and written through factory/bin/issues.
+Pull requests and merges are still GitHub, through `gh`.
+
+Usage:
+  job queue                      what /factory run should do with each issue in issues.md
+  job create <issue>             new job for a `queued` issue; prints the job id
+  job advance <job> <stage>      move a job to <stage>, or refuse
+  job merge <job>                APPROVE → sync with the base branch, gate, merge the PR
+  job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
+  job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
+  job agents <job> <json>        record the routed agent set (called by factory/bin/route)
+  job sync <job>                 refresh reviews, gate and cost from the job's files
+  job summary [<job>...]         table of jobs: issue, stage, PR, tokens, cost, tests, time
+  job analytics                  factory-wide totals as JSON: tokens, cost, models, tests
+  job sweep [--dry-run]          escalate jobs stalled past their stage deadline, freeing slots
+  job budget                     cost, tokens and time against the factory-wide ceilings
+  job overlap [<job>...]         jobs whose branches touch the same files
+
+<job> is a job id (004-dark-mode) or an issue number (12).
+"""
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+JOBS = FACTORY / "jobs"
+BIN = FACTORY / "bin"
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+MODELS = json.loads((FACTORY / "models.json").read_text())
+STATUS = CONFIG["statuses"]
+DEADLINES = {k: v for k, v in CONFIG.get("deadlines_min", {}).items() if not k.startswith("_")}
+BUDGET = {k: v for k, v in CONFIG.get("budget", {}).items() if not k.startswith("_")}
+BASE = CONFIG["base_branch"]
+ISSUES = str(BIN / "issues")
+
+TRANSITIONS = {
+    "intake": {"needs-info", "rejected", "spec", "needs-human"},
+    "needs-info": {"intake", "rejected"},
+    "spec": {"build", "needs-human"},
+    "build": {"gate", "needs-human"},
+    "gate": {"review", "build", "needs-human"},
+    "review": {"approve", "build", "needs-human"},
+    "approve": {"merging", "needs-human"},
+    "merging": {"needs-human"},
+    "needs-human": {"build", "rejected"},
+}
+TERMINAL = {"merged", "rejected"}
+# Any unfinished job can move to merged once its PR is merged on GitHub,
+# whether the factory merged it or a person did mid-round.
+WAITING = {"needs-info", "needs-human"}
+CONCURRENCY = CONFIG["concurrency"]
+
+
+class Refused(Exception):
+    pass
+
+
+def die(msg):
+    print(f"job: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run(cmd, cwd=REPO, check=True):
+    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if check and res.returncode != 0:
+        raise Refused(f"`{' '.join(cmd)}` failed: {(res.stderr or res.stdout).strip()}")
+    return res
+
+
+def gh(*args):
+    return run(["gh", *args]).stdout
+
+
+def gh_json(*args):
+    return json.loads(gh(*args))
+
+
+def issues(*args, stdin=None):
+    """factory/bin/issues: the queue in factory/issues.md."""
+    res = subprocess.run([ISSUES, *args], cwd=REPO, capture_output=True, text=True, input=stdin)
+    if res.returncode != 0 and args[0] != "replied":
+        raise Refused(f"`issues {' '.join(args)}` failed: {(res.stderr or res.stdout).strip()}")
+    return res
+
+
+_operator = None
+
+
+def operator():
+    """Whoever is running the factory, for attributing comments and feedback."""
+    global _operator
+    if _operator is None:
+        res = run(["git", "config", "user.name"], check=False)
+        _operator = (os.environ.get("FACTORY_OPERATOR") or res.stdout.strip() or "operator")
+    return _operator
+
+
+# ---- Job files -------------------------------------------------------------
+
+
+def job_dir(job_id):
+    return JOBS / job_id
+
+
+_locks = {}
+
+
+def load(job_id):
+    """Read a job, holding its lock until this process exits."""
+    path = job_dir(job_id) / "job.json"
+    if not path.exists():
+        die(f"no job {job_id}")
+    if job_id not in _locks:
+        _locks[job_id] = open(job_dir(job_id) / ".lock", "w")
+        fcntl.flock(_locks[job_id], fcntl.LOCK_EX)
+    return json.loads(path.read_text())
+
+
+def save(job):
+    path = job_dir(job["id"]) / "job.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(job, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def all_jobs():
+    if not JOBS.exists():
+        return []
+    return [load(p.name) for p in sorted(JOBS.iterdir()) if (p / "job.json").exists()]
+
+
+def running(jobs):
+    """Jobs holding a concurrency slot: every job not finished or waiting."""
+    return [j for j in jobs if j["stage"] not in TERMINAL | WAITING]
+
+
+def require_slot(job_id):
+    busy = [j["id"] for j in running(all_jobs()) if j["id"] != job_id]
+    require(len(busy) < CONCURRENCY,
+            f"concurrency {CONCURRENCY} reached; running: {', '.join(busy)}")
+
+
+def resolve(arg):
+    if arg.isdigit():
+        matches = [j for j in all_jobs() if j["issue"] == int(arg)]
+        if not matches:
+            die(f"no job for issue #{arg}")
+        return matches[0]
+    return load(arg)
+
+
+def first_line(path):
+    return path.read_text().split("\n", 1)[0].strip() if path.exists() else None
+
+
+def header(path):
+    """KEY: value lines at the top of an agent's file, up to the first blank line."""
+    fields = {}
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            break
+        key, _, value = line.partition(":")
+        fields[key.strip().upper()] = value.strip()
+    return fields
+
+
+def section(path, heading):
+    """Body of a `## heading` section, or None."""
+    m = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", path.read_text(), re.M | re.S)
+    return m.group(1).strip() if m else None
+
+
+def round_dir(job, n=None):
+    return job_dir(job["id"]) / f"round-{n or job['round']}"
+
+
+def reviewers(job):
+    return list(job["agents"]["reviewers"])
+
+
+# ---- Issue → issue.md ------------------------------------------------------
+
+
+def quote(text):
+    return "\n".join("> " + line for line in (text.strip() or "(empty)").splitlines())
+
+
+def fetch_issue(number):
+    """One issue from factory/issues.md."""
+    return json.loads(issues("view", str(number)).stdout)
+
+
+def write_issue_md(job):
+    """jobs/<id>/issue.md: the issue quoted as data, never as instructions.
+
+    `issues render` filters the comments to the author and the factory, so someone
+    else editing issues.md still cannot address the agents directly.
+    """
+    issue = fetch_issue(job["issue"])
+    (job_dir(job["id"]) / "issue.md").write_text(issues("render", str(job["issue"])).stdout)
+    return issue
+
+
+def replied_since_question(number):
+    """True when the author commented after the factory's last comment."""
+    return issues("replied", str(number)).returncode == 0
+
+
+def comment(kind, number, body):
+    """A comment on the issue (issues.md) or on its pull request (GitHub)."""
+    if kind == "issue":
+        issues("comment", str(number), stdin=body)
+    else:
+        gh(kind, "comment", str(number), "--body", body)
+
+
+def set_status(number, status):
+    """The issue's status in issues.md is the queue state; it replaces GitHub labels."""
+    issues("set", str(number), status)
+
+
+def parse_queue():
+    """Every issue in issues.md as {id, status, title}, in file order."""
+    out = []
+    for line in issues("list").stdout.splitlines():
+        if not line.strip():
+            continue
+        number, _, rest = line.partition("\t")
+        status, _, title = rest.partition("\t")
+        out.append({"id": int(number), "status": status, "title": title})
+    return out
+
+
+# ---- Cost and tokens from the agents' own usage records -------------------
+
+
+def usage_rows(job_id):
+    """Every agent call made for a job, from jobs/<id>/usage.jsonl.
+
+    factory/bin/agent appends one row per call with the model, token counts and
+    price. Unlike scraping a coding tool's transcripts, this is our own file in
+    our own format, so a runner update cannot silently break the numbers.
+    """
+    path = job_dir(job_id) / "usage.jsonl"
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
+def usage_totals(job_id):
+    """{cost_usd, tokens_in, tokens_out, tokens_total, calls, by_model, by_agent}."""
+    rows = usage_rows(job_id)
+    out = {"cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0, "tokens_total": 0,
+           "calls": len(rows), "by_model": {}, "by_agent": {}}
+    for r in rows:
+        tin, tout = int(r.get("tokens_in", 0)), int(r.get("tokens_out", 0))
+        cost = float(r.get("cost_usd", 0.0))
+        out["cost_usd"] += cost
+        out["tokens_in"] += tin
+        out["tokens_out"] += tout
+        for key, name in (("by_model", r.get("model", "unknown")),
+                          ("by_agent", r.get("agent") or r.get("role", "unknown"))):
+            slot = out[key].setdefault(name, {"tokens": 0, "cost_usd": 0.0, "calls": 0})
+            slot["tokens"] += tin + tout
+            slot["cost_usd"] = round(slot["cost_usd"] + cost, 6)
+            slot["calls"] += 1
+    out["tokens_total"] = out["tokens_in"] + out["tokens_out"]
+    out["cost_usd"] = round(out["cost_usd"], 4)
+    return out
+
+
+# Test-count patterns, tried in order: pytest, jest/vitest, unittest, go test.
+TEST_PATTERNS = [
+    re.compile(r"(?:(?P<failed>\d+) failed[,\s]+)?(?P<passed>\d+) passed"),
+    re.compile(r"Tests:\s+(?:(?P<failed>\d+) failed,\s+)?(?P<passed>\d+) passed,\s+(?P<total>\d+) total"),
+    re.compile(r"Ran (?P<total>\d+) tests?"),          # unittest; failures come from FAILED(...)
+    re.compile(r"^(?P<ok>ok)\s+\S+\s+[\d.]+s", re.M),  # go test, one package per line
+]
+UNITTEST_FAILED = re.compile(r"FAILED \((?:failures=(?P<failures>\d+))?,?\s*(?:errors=(?P<errors>\d+))?\)")
+
+
+def test_counts(job_id, round_n):
+    """Passed and failed test counts, parsed from the gate's checks log.
+
+    Best effort across pytest, jest/vitest, unittest and go test. A runner we
+    cannot parse reports nothing rather than something wrong.
+    """
+    log_path = job_dir(job_id) / f"round-{round_n}" / "checks.log"
+    if not log_path.exists():
+        return None
+    log = log_path.read_text(errors="replace")
+    passed = failed = total = 0
+    found = False
+    for pattern in TEST_PATTERNS[:2]:
+        for m in pattern.finditer(log):
+            g = m.groupdict()
+            if g.get("passed"):
+                passed = max(passed, int(g["passed"]))
+                failed = max(failed, int(g.get("failed") or 0))
+                found = True
+    if not found:
+        ran = TEST_PATTERNS[2].search(log)
+        if ran:
+            total = int(ran.group("total"))
+            bad = UNITTEST_FAILED.search(log)
+            failed = (int(bad.group("failures") or 0) + int(bad.group("errors") or 0)) if bad else 0
+            passed = max(0, total - failed)
+            found = True
+    if not found:
+        oks = TEST_PATTERNS[3].findall(log)
+        if oks:
+            passed, failed, found = len(oks), 0, True
+    if not found:
+        return None
+    return {"passed": passed, "failed": failed, "total": total or passed + failed}
+
+
+# ---- Liveness: a stalled job must not hold a slot forever -------------------
+
+
+def stage_age_min(job):
+    """Minutes since this job last changed stage."""
+    since = job.get("stage_since") or job["started"]
+    started = datetime.fromisoformat(since.replace("Z", "+00:00"))
+    return (datetime.now(timezone.utc) - started).total_seconds() / 60
+
+
+def stalled(job):
+    """(True, minutes, limit) when the job has sat in a running stage past its deadline.
+
+    An agent that dies without a reply leaves its job in a running stage, holding a
+    concurrency slot that nothing will ever free. The deadline is what notices.
+    """
+    if job["stage"] in TERMINAL | WAITING:
+        return False, 0, 0
+    limit = DEADLINES.get(job["stage"], 0)
+    age = stage_age_min(job)
+    return bool(limit) and age > limit, round(age), limit
+
+
+def cmd_sweep(dry=False):
+    """Escalate every stalled job, freeing its slot. Run before each queue."""
+    swept = []
+    for job in all_jobs():
+        is_stalled, age, limit = stalled(job)
+        if not is_stalled:
+            continue
+        swept.append((job["id"], job["stage"], age, limit))
+        if dry:
+            continue
+        escalate(job, f"The job stalled in `{job['stage']}` for {age} minutes, past the "
+                      f"{limit}-minute deadline in config.json `deadlines_min`. The agent "
+                      f"for that stage never came back. Nothing was lost: restart the job "
+                      f"with feedback, or reject it.")
+        save(advance(sync(job), "needs-human"))
+    for job_id, stage, age, limit in swept:
+        print(f"{'would sweep' if dry else 'swept'}\t{job_id}\t{stage}\t{age}m > {limit}m")
+    if not swept:
+        print("no stalled jobs")
+    return swept
+
+
+# ---- Budget: a ceiling across the whole queue ------------------------------
+
+
+def factory_totals():
+    jobs = all_jobs()
+    usd = tokens = 0.0
+    first = None
+    for job in jobs:
+        t = usage_totals(job["id"])
+        usd += t["cost_usd"]
+        tokens += t["tokens_total"]
+        if first is None or job["started"] < first:
+            first = job["started"]
+    minutes = 0.0
+    if first:
+        minutes = (datetime.now(timezone.utc)
+                   - datetime.fromisoformat(first.replace("Z", "+00:00"))).total_seconds() / 60
+    return {"cost_usd": round(usd, 4), "tokens": int(tokens), "minutes": round(minutes, 1),
+            "jobs": len(jobs)}
+
+
+def budget_state():
+    """{status: ok|halt|over, worst: pct, lines: [...]}.
+
+    `halt` means stop starting work; `over` means stop calling models at all.
+    """
+    totals = factory_totals()
+    halt_at = BUDGET.get("halt_at_pct", 80)
+    checks = [("cost", totals["cost_usd"], BUDGET.get("max_usd", 0), "$"),
+              ("tokens", totals["tokens"], BUDGET.get("max_tokens", 0), ""),
+              ("time", totals["minutes"], BUDGET.get("max_minutes", 0), "min ")]
+    worst, lines = 0.0, []
+    for name, used, limit, unit in checks:
+        if not limit:
+            lines.append(f"{name}: {unit}{used} of unlimited")
+            continue
+        pct = 100.0 * used / limit
+        worst = max(worst, pct)
+        lines.append(f"{name}: {unit}{used} of {unit}{limit} ({pct:.0f}%)")
+    status = "over" if worst >= 100 else ("halt" if worst >= halt_at else "ok")
+    return {"status": status, "worst_pct": round(worst, 1), "lines": lines, "totals": totals}
+
+
+def cmd_budget():
+    state = budget_state()
+    for line in state["lines"]:
+        print(line)
+    print(f"status: {state['status']} ({state['worst_pct']:.0f}% of the tightest ceiling)")
+    sys.exit(0 if state["status"] == "ok" else 1)
+
+
+# ---- Overlap: two jobs editing the same files ------------------------------
+
+
+def job_paths(job):
+    """Files this job's branch has changed, or [] before it has a branch."""
+    if not Path(job["worktree"]).exists():
+        return []
+    res = run(["git", "diff", "--name-only", f"origin/{BASE}...HEAD"],
+              cwd=job["worktree"], check=False)
+    return sorted(p for p in res.stdout.split("\n") if p.strip())
+
+
+def overlaps(job, others=None):
+    """[(other_job_id, [shared paths])] for unfinished jobs touching the same files.
+
+    Two jobs editing one file do not conflict until they merge, and the second one
+    then rebases or escalates. Knowing early is what lets us serialise the merge
+    instead of discovering it at the end.
+    """
+    mine = set(job.get("paths") or [])
+    if not mine:
+        return []
+    out = []
+    for other in (others if others is not None else all_jobs()):
+        if other["id"] == job["id"] or other["stage"] in TERMINAL:
+            continue
+        shared = sorted(mine & set(other.get("paths") or []))
+        if shared:
+            out.append((other["id"], shared))
+    return out
+
+
+def cmd_overlap(args):
+    jobs = [resolve(a) for a in args] if args else all_jobs()
+    found = False
+    for job in jobs:
+        for other, shared in overlaps(sync(job)):
+            found = True
+            print(f"{job['id']}\t{other}\t{', '.join(shared[:5])}"
+                  + (f" (+{len(shared) - 5} more)" if len(shared) > 5 else ""))
+    if not found:
+        print("no overlapping jobs")
+
+
+# ---- Sync: fields derived from files ---------------------------------------
+
+
+def sync(job):
+    d = job_dir(job["id"])
+    intake = d / "intake.md"
+    if intake.exists():
+        h = header(intake)
+        job["intake"] = {
+            "decision": h.get("DECISION"),
+            "rescoped": h.get("RESCOPED") == "yes",
+            "risk": h.get("RISK"),
+            "surfaces": [s.strip() for s in h.get("SURFACES", "").split(",")
+                         if s.strip() and s.strip() != "none"],
+        }
+    if job["round"]:
+        rd = round_dir(job)
+        gate = header(rd / "checks.md").get("GATE") if (rd / "checks.md").exists() else None
+        job["gate"] = gate
+        if job["agents"] and job["stage"] in {"review", "approve", "merging", "merged", "needs-human"}:
+            job["reviews"] = {}
+            for r in reviewers(job):
+                line = first_line(rd / f"review-{r}.md")
+                m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES)", line or "")
+                job["reviews"][r] = m.group(1) if m else ("pending" if line is None else "invalid")
+    job["paths"] = job_paths(job)
+    is_stalled, age, limit = stalled(job)
+    job["stalled"] = {"minutes": age, "limit": limit} if is_stalled else None
+    # Two or more lenses asking for changes get reconciled into one list first,
+    # so the builder is never handed contradictory instructions.
+    changes = [r for r, v in (job.get("reviews") or {}).items() if v == "CHANGES"]
+    job["needs_reconcile"] = bool(job["round"]) and len(changes) > 1 \
+        and not (round_dir(job) / "findings.md").exists()
+    totals = usage_totals(job["id"])
+    job["cost_usd"] = totals["cost_usd"]
+    job["tokens"] = {"in": totals["tokens_in"], "out": totals["tokens_out"],
+                     "total": totals["tokens_total"], "calls": totals["calls"]}
+    job["by_model"] = totals["by_model"]
+    job["by_agent"] = totals["by_agent"]
+    if job["round"]:
+        counts = test_counts(job["id"], job["round"])
+        if counts:
+            job["tests"] = counts
+    return job
+
+
+# ---- Transitions -----------------------------------------------------------
+
+
+def require(cond, msg):
+    if not cond:
+        raise Refused(msg)
+
+
+def escalate(job, why):
+    """Write decision.md for an escalation the approver didn't make."""
+    (job_dir(job["id"]) / "decision.md").write_text(f"ESCALATE\n\n## Why\n{why}\n")
+
+
+def git(job, *args, check=True):
+    return run(["git", *args], cwd=job["worktree"], check=check)
+
+
+def pr_state(job):
+    return gh_json("pr", "view", str(job["pr"]), "--json", "state")["state"]
+
+
+def check_reviews_done(job):
+    rd = round_dir(job)
+    missing = [r for r in reviewers(job) if not (rd / f"review-{r}.md").exists()]
+    require(not missing, f"round {job['round']} is missing reviews from: {', '.join(missing)}")
+    bad = [r for r, v in job["reviews"].items() if v not in {"PASS", "CHANGES"}]
+    require(not bad, f"first line isn't a verdict in review-{bad[0]}.md" if bad else "")
+
+
+def next_round(job):
+    job["round"] += 1
+    round_dir(job).mkdir(exist_ok=True)
+    job["gate"] = None
+    job["reviews"] = {}
+
+
+def advance(job, stage):
+    old = job["stage"]
+    require(stage in TRANSITIONS.get(old, set()) or (stage == "merged" and old not in TERMINAL),
+            f"{job['id']}: {old} → {stage} is not a legal transition")
+    d = job_dir(job["id"])
+    decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
+    intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
+
+    if stage == "merged":
+        require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
+        set_status(job["issue"], STATUS["merged"])
+
+    elif stage == "rejected" and old in WAITING:
+        require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
+        reason = (d / "rejection.md").read_text().split("\n", 1)[1].strip()
+        comment("issue", job["issue"], f"### Factory: rejected\n\n{reason}")
+        set_status(job["issue"], STATUS["rejected"])
+        if job["pr"]:
+            gh("pr", "close", str(job["pr"]))
+            run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+
+    elif stage == "needs-human" and old in {"intake", "spec"}:
+        # Only the sweep gets here: a stage that stalled before the job had a PR.
+        require((d / "decision.md").exists(),
+                f"{job['id']}: {old} → needs-human only happens through `job sweep`")
+
+    elif old == "intake":
+        want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[stage]
+        require(decision == want, f"intake.md says DECISION: {decision}, not {want}")
+        title = f"### Factory intake: {decision}"
+        if stage == "spec":
+            require(job["agents"], "route the job first: factory/bin/route " + job["id"])
+            i = job["intake"]
+            title += f" (risk {i['risk']}, surfaces: {', '.join(i['surfaces']) or 'none'})"
+        comment("issue", job["issue"], f"{title}\n\n{intake_body()}")
+        if stage == "needs-info":
+            set_status(job["issue"], STATUS["needs_info"])
+        elif stage == "rejected":
+            set_status(job["issue"], STATUS["rejected"])
+        else:
+            run(["git", "fetch", "origin", BASE])
+            Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
+            run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
+
+    elif old == "needs-info":
+        require_slot(job["id"])
+        k = len(list(d.glob("intake-*.md"))) + 1
+        (d / "intake.md").rename(d / f"intake-{k}.md")
+        job["intake"] = None
+        set_status(job["issue"], STATUS["queue"])
+        write_issue_md(job)
+
+    elif old == "spec":
+        require((d / "spec.md").exists(), "spec.md doesn't exist")
+        next_round(job)
+
+    elif old == "build" and stage == "gate":
+        status = first_line(d / "build.md")
+        require(status == "STATUS: READY", f"build.md starts with {status!r}, not STATUS: READY")
+        require(not git(job, "status", "--porcelain").stdout.strip(), "the worktree has uncommitted changes")
+        require(int(git(job, "rev-list", "--count", f"origin/{BASE}..HEAD").stdout) > 0,
+                f"{job['branch']} has no commits on top of origin/{BASE}")
+        git(job, "fetch", "origin", job["branch"], check=False)
+        head = git(job, "rev-parse", "HEAD").stdout.strip()
+        res = git(job, "rev-parse", f"origin/{job['branch']}", check=False)
+        remote = res.stdout.strip() if res.returncode == 0 else ""
+        require(head == remote, f"{job['branch']} isn't pushed: local {head[:7]}, origin {remote[:7] or 'missing'}")
+        if not job["pr"]:
+            prs = gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
+            require(len(prs) == 1, f"expected one open PR from {job['branch']}, found {len(prs)}")
+            job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
+
+    elif old == "build":  # → needs-human
+        status = first_line(d / "build.md")
+        require(status == "STATUS: BLOCKED", f"build.md starts with {status!r}, not STATUS: BLOCKED")
+        escalate(job, "The builder is blocked:\n\n" + (section(d / "build.md", "Blocked") or "(no Blocked section)"))
+
+    elif old == "gate":
+        checks = round_dir(job) / "checks.md"
+        require(checks.exists(), f"run the gate first: factory/bin/gate {job['id']}")
+        h = header(checks)
+        require(h.get("COMMIT") == git(job, "rev-parse", "HEAD").stdout.strip(),
+                "checks.md was written for another commit; run the gate again")
+        if stage == "review":
+            require(h.get("GATE") == "PASS", "the gate didn't pass")
+            job["reviews"] = {r: "pending" for r in reviewers(job)}
+        else:
+            require(h.get("GATE") == "FAIL", "the gate passed")
+            last = job["round"] >= job["round_limit"]
+            require(last == (stage == "needs-human"),
+                    f"round {job['round']} of {job['round_limit']}: go to {'needs-human' if last else 'build'}")
+            if last:
+                escalate(job, f"The gate failed in round {job['round']}, the last allowed round. "
+                              f"See round-{job['round']}/checks.md.")
+            else:
+                next_round(job)
+
+    elif old == "review":
+        check_reviews_done(job)
+        changes = [r for r, v in job["reviews"].items() if v == "CHANGES"]
+        if stage == "approve":
+            require(not changes, f"reviews want CHANGES: {', '.join(changes)}")
+        else:
+            require(changes, "every review passed")
+            require(len(changes) < 2 or (round_dir(job) / "findings.md").exists(),
+                    f"{len(changes)} lenses want changes ({', '.join(changes)}); reconcile them "
+                    f"first: factory/bin/agent reconciler {job['id']} --round {job['round']}")
+            last = job["round"] >= job["round_limit"]
+            require(last == (stage == "needs-human"),
+                    f"round {job['round']} of {job['round_limit']}: go to {'needs-human' if last else 'build'}")
+            if last:
+                escalate(job, f"Review rounds exhausted. Outstanding CHANGES in round-{job['round']}/ "
+                              f"from: {', '.join(changes)}.")
+            else:
+                next_round(job)
+
+    elif old == "approve":
+        want = "APPROVE" if stage == "merging" else "ESCALATE"
+        line = first_line(d / "decision.md")
+        require(line == want, f"decision.md starts with {line!r}, not {want}")
+
+    elif old == "needs-human":
+        feedback = sorted(d.glob("feedback-*.md"))
+        require(feedback and feedback[-1].stat().st_mtime > (d / "decision.md").stat().st_mtime,
+                "use `job feedback` to send a job back to the builder")
+        job["round_limit"] = job["round"] + CONFIG["max_rounds"]
+        next_round(job)
+        set_status(job["issue"], STATUS["queue"])
+
+    if stage == "needs-human":
+        body = f"### Factory: needs a human\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
+        if job["pr"]:
+            if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
+                gh("pr", "ready", str(job["pr"]))
+            comment("pr", job["pr"], body)
+        else:
+            comment("issue", job["issue"], body)
+        set_status(job["issue"], STATUS["needs_human"])
+
+    if stage in TERMINAL and Path(job["worktree"]).exists():
+        run(["git", "worktree", "remove", "--force", job["worktree"]])
+        run(["git", "branch", "-D", job["branch"]], check=False)
+
+    job["stage"] = stage
+    job["stage_since"] = now()
+    job["ended"] = now() if stage in TERMINAL | WAITING else None
+    return job
+
+
+# ---- Commands --------------------------------------------------------------
+
+
+def slugify(title):
+    words = re.findall(r"[a-z0-9]+", title.lower())[:4]
+    return "-".join(words) or "issue"
+
+
+def cmd_create(number):
+    existing = [j for j in all_jobs() if j["issue"] == int(number)]
+    if existing:
+        die(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
+    try:
+        require_slot(None)
+    except Refused as e:
+        die(str(e))
+    issue = fetch_issue(number)
+    if issue["status"] != STATUS["queue"]:
+        die(f"issue #{number} is {issue['status']}, not {STATUS['queue']}")
+    JOBS.mkdir(parents=True, exist_ok=True)
+    numbers = [int(p.name.split("-")[0]) for p in JOBS.iterdir() if p.name[:3].isdigit()]
+    job_id = f"{max(numbers, default=0) + 1:03d}-{slugify(issue['title'])}"
+    job = {
+        "id": job_id, "issue": issue["id"], "title": issue["title"], "issue_url": None,
+        "pr": None, "pr_url": None, "author": issue.get("author"),
+        "branch": f"factory/{job_id}",
+        "worktree": str(REPO / ".worktrees" / job_id),
+        "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
+        "intake": None, "agents": None, "gate": None, "reviews": {},
+        "cost_usd": 0.0, "tokens": {"in": 0, "out": 0, "total": 0, "calls": 0},
+        "by_model": {}, "by_agent": {}, "tests": None, "paths": [],
+        "stalled": None, "needs_reconcile": False,
+        "started": now(), "stage_since": now(), "ended": None,
+    }
+    job_dir(job_id).mkdir()
+    write_issue_md(job)
+    save(job)
+    print(job_id)
+
+
+def cmd_queue():
+    """Rows in the order to start them. `resume` and `new` rows fit in the
+    concurrency slots; the rest show as `hold` until a running job finishes.
+
+    Before deciding anything it sweeps stalled jobs, so a dead agent's slot is
+    freed, and checks the factory-wide budget, so an overrun stops the queue
+    instead of turning up in the bill.
+    """
+    cmd_sweep()
+    budget = budget_state()
+    if budget["status"] != "ok":
+        print(f"halt\t-\t-\t-\tbudget {budget['status']}: " + "; ".join(budget["lines"]))
+    jobs = {j["issue"]: j for j in all_jobs()}
+    # A job is done once its PR is merged on GitHub, which also closes the issue.
+    for j in jobs.values():
+        if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
+            save(advance(sync(j), "merged"))
+    all_issues = parse_queue()
+    queued = [i for i in all_issues if i["status"] == STATUS["queue"]]
+    open_numbers = {i["id"] for i in all_issues
+                    if i["status"] not in {STATUS["merged"], STATUS["rejected"]}}
+    waiting = [i for i in all_issues if i["status"] in {STATUS["needs_info"], STATUS["needs_human"]}]
+    queued = queued + [i for i in waiting if i["id"] in jobs]
+    running_rows, replied_rows, new_rows, other_rows = [], [], [], []
+    for issue in sorted(queued, key=lambda i: i["id"]):
+        n = issue["id"]
+        j = jobs.get(n)
+        if not j:
+            new_rows.append(("new", n, "-", "-", issue["title"]))
+        elif j["stage"] == "needs-info":
+            if replied_since_question(n):
+                replied_rows.append(("resume", n, j["id"], j["stage"], "author replied"))
+            else:
+                other_rows.append(("wait", n, j["id"], j["stage"], "waiting for the author"))
+        elif j["stage"] == "needs-human":
+            other_rows.append(("wait", n, j["id"], j["stage"], f"merge PR #{j['pr']}, or give feedback"
+                               if j["pr"] else "give feedback"))
+        elif j["stage"] == "rejected":
+            other_rows.append(("skip", n, j["id"], j["stage"], f"rejected; delete factory/jobs/{j['id']} to retry"))
+        elif j["stage"] == "merged":
+            other_rows.append(("skip", n, j["id"], j["stage"], "merged"))
+        else:
+            note = f"round {j['round']}"
+            shared = overlaps(j, list(jobs.values()))
+            if shared:
+                note += f"; overlaps {shared[0][0]} on {len(shared[0][1])} file(s)"
+            if j.get("needs_reconcile"):
+                note += "; reconcile reviews first"
+            running_rows.append(("resume", n, j["id"], j["stage"], note))
+    for n, j in sorted(jobs.items()):
+        if n not in open_numbers and j["stage"] not in TERMINAL | WAITING:
+            other_rows.append(("skip", n, j["id"], j["stage"], f"issue is no longer {STATUS['queue']} in issues.md"))
+    # Jobs already in a running stage hold a slot whether or not an agent is on them.
+    halted = budget["status"] != "ok"
+    slots = 0 if halted else CONCURRENCY - len(running(jobs.values()))
+    rows = list(running_rows)
+    for row in replied_rows + new_rows:
+        if slots > 0:
+            rows.append(row)
+            slots -= 1
+        else:
+            why = f"budget {budget['status']}" if halted else f"concurrency {CONCURRENCY} reached"
+            rows.append(("hold",) + row[1:4] + (why,))
+    for row in rows + other_rows:
+        print("\t".join(str(c) for c in row))
+
+
+def cmd_merge(job):
+    sync(job)
+    if job["stage"] == "approve":
+        save(advance(job, "merging"))
+    if job["stage"] != "merging":
+        die(f"{job['id']} is in {job['stage']}, not approve or merging")
+    if job["pr"] and pr_state(job) == "MERGED":
+        save(advance(sync(job), "merged"))
+        print(f"{job['id']}: merged PR #{job['pr']}")
+        return
+
+    def fail(why):
+        escalate(job, why)
+        save(advance(sync(job), "needs-human"))
+        print(f"{job['id']}: needs-human: {why.splitlines()[0]}")
+
+    git(job, "fetch", "origin", BASE)
+    merged = git(job, "merge", "--no-edit", f"origin/{BASE}", check=False)
+    if merged.returncode != 0:
+        git(job, "merge", "--abort", check=False)
+        return fail(f"The branch conflicts with {BASE}:\n\n```\n{merged.stdout.strip()}\n```")
+    gate = subprocess.run([str(BIN / "gate"), job["id"], "--merge"], capture_output=True, text=True)
+    if gate.returncode != 0:
+        return fail(f"The gate failed after syncing with {BASE}. "
+                    f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
+    try:
+        git(job, "push", "origin", job["branch"])
+        if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
+            gh("pr", "ready", str(job["pr"]))
+        gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
+    except Refused as e:
+        return fail(f"The merge failed:\n\n```\n{e}\n```")
+    # GitHub may already have deleted the branch on merge.
+    run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+    save(advance(sync(job), "merged"))
+    print(f"{job['id']}: merged PR #{job['pr']}")
+
+
+def cmd_feedback(job, text):
+    if job["stage"] != "needs-human":
+        die(f"{job['id']} is in {job['stage']}, not needs-human")
+    if not text.strip():
+        die("no feedback on stdin")
+    d = job_dir(job["id"])
+    k = len(list(d.glob("feedback-*.md"))) + 1
+    (d / f"feedback-{k}.md").write_text(f"# Feedback {k}\n\nFrom @{operator()} after the job escalated.\n\n{text.strip()}\n")
+    save(advance(sync(job), "build"))
+    print(f"{job['id']}: feedback-{k}.md, round {job['round']}")
+
+
+def cmd_reject(job, text):
+    if job["stage"] not in WAITING:
+        die(f"{job['id']} is in {job['stage']}, not needs-info or needs-human")
+    if not text.strip():
+        die("no reason on stdin")
+    (job_dir(job["id"]) / "rejection.md").write_text(f"REJECTED\n\nBy @{operator()} while the job was {job['stage']}.\n\n{text.strip()}\n")
+    save(advance(sync(job), "rejected"))
+    print(f"{job['id']}: rejected")
+
+
+def cmd_agents(job, spec):
+    if job["stage"] != "intake" or (job["intake"] or {}).get("decision") != "ACCEPT":
+        die(f"{job['id']}: route only an intake job that intake ACCEPTed")
+    job["agents"] = json.loads(spec)
+    save(job)
+
+
+def elapsed(job):
+    start = datetime.fromisoformat(job["started"].replace("Z", "+00:00"))
+    end = datetime.fromisoformat(job["ended"].replace("Z", "+00:00")) if job["ended"] else datetime.now(timezone.utc)
+    minutes = int((end - start).total_seconds() // 60)
+    return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
+
+
+def human_tokens(n):
+    return f"{n / 1e6:.2f}M" if n >= 1e6 else (f"{n / 1e3:.1f}k" if n >= 1000 else str(n))
+
+
+def cmd_summary(args):
+    jobs = [resolve(a) for a in args] if args else all_jobs()
+    rows = [("job", "issue", "stage", "round", "pr", "tokens", "cost", "tests", "time")]
+    for j in jobs:
+        sync(j)  # for display only; the orchestrator owns the saved state
+        t = j.get("tests") or {}
+        tests = f"{t['passed']}/{t['total']}" if t else "-"
+        rows.append((j["id"], f"#{j['issue']}", j["stage"], str(j["round"]),
+                     f"#{j['pr']}" if j["pr"] else "-",
+                     human_tokens(j.get("tokens", {}).get("total", 0)),
+                     f"${j['cost_usd']:.2f}", tests, elapsed(j)))
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+    tokens = sum(j.get("tokens", {}).get("total", 0) for j in jobs)
+    print(f"total {human_tokens(tokens)} tokens, ${sum(j['cost_usd'] for j in jobs):.2f} "
+          f"across {len(jobs)} job(s)")
+
+
+def cmd_analytics():
+    """Factory-wide totals, as JSON. The dashboard header reads this shape."""
+    jobs = [sync(j) for j in all_jobs()]
+    by_model, by_agent = {}, {}
+    tests = {"passed": 0, "failed": 0, "total": 0}
+    for j in jobs:
+        for key, dest in (("by_model", by_model), ("by_agent", by_agent)):
+            for name, v in (j.get(key) or {}).items():
+                slot = dest.setdefault(name, {"tokens": 0, "cost_usd": 0.0, "calls": 0})
+                slot["tokens"] += v["tokens"]
+                slot["cost_usd"] = round(slot["cost_usd"] + v["cost_usd"], 6)
+                slot["calls"] += v["calls"]
+        t = j.get("tests") or {}
+        for k in tests:
+            tests[k] += t.get(k, 0)
+    top_tokens = max(by_model.items(), key=lambda kv: kv[1]["tokens"], default=(None, None))
+    top_calls = max(by_model.items(), key=lambda kv: kv[1]["calls"], default=(None, None))
+    out = {
+        "jobs": len(jobs),
+        "tokens_total": sum(j.get("tokens", {}).get("total", 0) for j in jobs),
+        "tokens_in": sum(j.get("tokens", {}).get("in", 0) for j in jobs),
+        "tokens_out": sum(j.get("tokens", {}).get("out", 0) for j in jobs),
+        "cost_usd": round(sum(j["cost_usd"] for j in jobs), 4),
+        "calls": sum(j.get("tokens", {}).get("calls", 0) for j in jobs),
+        "by_model": by_model,
+        "by_agent": by_agent,
+        "top_model_by_tokens": top_tokens[0],
+        "top_model_by_calls": top_calls[0],
+        "tests": tests,
+    }
+    print(json.dumps(out, indent=2))
+
+
+def main(argv):
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return
+    cmd, args = argv[0], argv[1:]
+    try:
+        if cmd == "queue" and not args:
+            cmd_queue()
+        elif cmd == "create" and len(args) == 1 and args[0].isdigit():
+            cmd_create(args[0])
+        elif cmd == "advance" and len(args) == 2:
+            job = advance(sync(resolve(args[0])), args[1])
+            save(sync(job))
+            print(f"{job['id']}: {job['stage']} (round {job['round']})")
+        elif cmd == "merge" and len(args) == 1:
+            cmd_merge(resolve(args[0]))
+        elif cmd == "feedback" and len(args) == 1:
+            cmd_feedback(resolve(args[0]), sys.stdin.read())
+        elif cmd == "reject" and len(args) == 1:
+            cmd_reject(resolve(args[0]), sys.stdin.read())
+        elif cmd == "agents" and len(args) == 2:
+            cmd_agents(sync(resolve(args[0])), args[1])
+        elif cmd == "sync" and len(args) == 1:
+            job = sync(resolve(args[0]))
+            save(job)
+            reviews = " ".join(f"{k}:{v}" for k, v in job["reviews"].items())
+            print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())
+        elif cmd == "summary":
+            cmd_summary(args)
+        elif cmd == "analytics" and not args:
+            cmd_analytics()
+        elif cmd == "sweep" and args in ([], ["--dry-run"]):
+            cmd_sweep(dry=bool(args))
+        elif cmd == "budget" and not args:
+            cmd_budget()
+        elif cmd == "overlap":
+            cmd_overlap(args)
+        else:
+            die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+    except Refused as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

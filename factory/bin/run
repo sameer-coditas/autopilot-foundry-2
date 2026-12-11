@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Drive the factory. No Claude Code, no LLM orchestrator: this script is it.
+
+Usage:
+  run [--once] [--profile <name>]   drain the queue, `concurrency` jobs at a time
+  run <issue> [--profile <name>]    run one issue now
+  run --plan                        print what a run would do, and do nothing
+
+The pipeline's order is not a judgment call, so no model makes it. This walks
+the same stages factory/bin/job enforces, calls factory/bin/agent for the steps
+that need one, and stops when every job is merged, rejected, or waiting on a
+human. State lives in files, so killing this and starting it again resumes.
+
+Each job runs in its own thread; `concurrency` in config.json caps how many.
+"""
+
+import json
+import re
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+JOBS = FACTORY / "jobs"
+BIN = FACTORY / "bin"
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+PORTS = CONFIG["ports"]
+
+PROFILE = []
+_print_lock = threading.Lock()
+
+
+def say(msg):
+    with _print_lock:
+        print(msg, flush=True)
+
+
+def sh(*args, stdin=None):
+    """Run one of the factory's scripts. Returns (ok, stdout, stderr)."""
+    res = subprocess.run([str(a) for a in args], cwd=REPO, capture_output=True,
+                         text=True, input=stdin)
+    return res.returncode == 0, res.stdout.strip(), res.stderr.strip()
+
+
+def job_cmd(*args, stdin=None):
+    return sh(BIN / "job", *args, stdin=stdin)
+
+
+def agent(role, job_id, *extra, round_n=None, port=None):
+    args = [BIN / "agent", role, job_id, *PROFILE]
+    if round_n:
+        args += ["--round", str(round_n)]
+    if port:
+        args += ["--port", str(port)]
+    if extra:
+        args += ["--", " ".join(str(e) for e in extra)]
+    return sh(*args)
+
+
+def load(job_id):
+    return json.loads((JOBS / job_id / "job.json").read_text())
+
+
+def first_line(job_id, *parts):
+    path = JOBS.joinpath(job_id, *parts)
+    return path.read_text().split("\n", 1)[0].strip() if path.exists() else None
+
+
+def port_for(job_id, offset):
+    n = int(job_id.split("-")[0])
+    return PORTS["base"] + PORTS["step"] * n + offset
+
+
+# ---- One job, from wherever it is to wherever it stops ---------------------
+
+
+DONE = {"merged", "rejected", "needs-info", "needs-human"}
+
+
+def drive(job_id):
+    """Walk one job through the pipeline until it finishes or needs a human."""
+    guard = 0
+    while guard < 40:
+        guard += 1
+        job = load(job_id)
+        stage = job["stage"]
+        if stage in DONE:
+            say(f"{job_id} #{job['issue']}: {stage}")
+            return stage
+        step = STAGES.get(stage)
+        if step is None:
+            say(f"{job_id}: unknown stage {stage!r}, stopping")
+            return stage
+        if step(job) is False:
+            return load(job_id)["stage"]
+    say(f"{job_id}: too many steps, stopping")
+    return load(job_id)["stage"]
+
+
+def fail(job, why):
+    say(f"{job['id']} #{job['issue']}: STOPPED — {why}")
+    return False
+
+
+def do_intake(job):
+    jid = job["id"]
+    ok, out, err = agent("intake", jid)
+    if not ok:
+        return fail(job, f"intake failed: {err or out}")
+    decision = (first_line(jid, "intake.md") or "").removeprefix("DECISION:").strip()
+    if decision == "ACCEPT":
+        ok, out, err = sh(BIN / "route", jid)
+        if not ok:
+            return fail(job, f"route failed: {err}")
+        say(f"{jid} #{job['issue']}: intake ACCEPT — {out}")
+        target = "spec"
+    elif decision == "NEEDS-INFO":
+        target = "needs-info"
+    elif decision == "REJECT":
+        target = "rejected"
+    else:
+        return fail(job, f"intake.md starts with {decision!r}, not a decision")
+    ok, out, err = job_cmd("advance", jid, target)
+    if not ok:
+        return fail(job, err)
+    say(f"{jid} #{job['issue']}: intake {decision} → {target}")
+    return True
+
+
+def do_spec(job):
+    jid = job["id"]
+    ok, out, err = agent("spec-writer", jid)
+    if not ok:
+        return fail(job, f"spec-writer failed: {err or out}")
+    ok, _, err = job_cmd("advance", jid, "build")
+    if not ok:
+        return fail(job, err)
+    say(f"{jid} #{job['issue']}: spec → build round {load(jid)['round']}")
+    return True
+
+
+def do_build(job):
+    jid, n = job["id"], job["round"]
+    why = build_reason(job)
+    ok, out, err = agent("builder", jid, why, round_n=n, port=port_for(jid, 0))
+    if not ok:
+        return fail(job, f"builder failed: {err or out}")
+    status = (first_line(jid, "build.md") or "").removeprefix("STATUS:").strip()
+    if status == "BLOCKED":
+        ok, _, err = job_cmd("advance", jid, "needs-human")
+        return True if ok else fail(job, err)
+    ok, _, err = job_cmd("advance", jid, "gate")
+    if not ok:
+        # One retry: tell the builder exactly why the move was refused.
+        say(f"{jid} #{job['issue']}: build refused ({err}); asking the builder again")
+        ok2, out2, err2 = agent("builder", jid, f"The factory refused to accept this build: {err}. "
+                                f"Fix that, push, and update build.md.", round_n=n, port=port_for(jid, 0))
+        if not ok2:
+            return fail(job, f"builder failed: {err2 or out2}")
+        ok, _, err = job_cmd("advance", jid, "gate")
+        if not ok:
+            return fail(job, f"build still refused: {err}")
+    say(f"{jid} #{job['issue']}: build round {n} READY → gate")
+    return True
+
+
+def build_reason(job):
+    """What this build round is for, in the builder's own terms."""
+    jid, n = job["id"], job["round"]
+    prev = JOBS / jid / f"round-{n - 1}"
+    feedback = sorted((JOBS / jid).glob("feedback-*.md"))
+    if feedback:
+        # Feedback newer than the last round's gate means the human restarted this job.
+        checks = prev / "checks.md"
+        newer = not checks.exists() or feedback[-1].stat().st_mtime > checks.stat().st_mtime
+        if newer:
+            return (f"The user gave feedback: read {feedback[-1].name} and address it, push, "
+                    f"and update build.md for round {n}.")
+    if n == 1:
+        return "Build round 1: implement spec.md from scratch."
+    if (prev / "findings.md").exists():
+        return (f"Round {n - 1} reviews were reconciled: read round-{n - 1}/findings.md and "
+                f"address every finding, push, and update build.md for round {n}.")
+    if (prev / "checks.md").exists() and "FAIL" in (prev / "checks.md").read_text()[:40]:
+        return (f"The gate failed: read round-{n - 1}/checks.md and checks.log, fix it, push, "
+                f"and update build.md for round {n}.")
+    return (f"Round {n - 1} reviews are in round-{n - 1}/. Address every VERDICT: CHANGES, "
+            f"push, and update build.md for round {n}.")
+
+
+def do_gate(job):
+    jid = job["id"]
+    ok, out, _ = sh(BIN / "gate", jid)
+    say(f"{jid} #{job['issue']}: {out}")
+    target = "review" if ok else "build"
+    moved, _, err = job_cmd("advance", jid, target)
+    if not moved and not ok:
+        moved, _, err = job_cmd("advance", jid, "needs-human")   # rounds exhausted
+    if not moved:
+        return fail(job, err)
+    return True
+
+
+def do_review(job):
+    """Every routed lens in parallel, then reconcile if more than one objects."""
+    jid, n = job["id"], job["round"]
+    lenses = list(job["agents"]["reviewers"])
+    todo = [r for r in lenses if not (JOBS / jid / f"round-{n}" / f"review-{r}.md").exists()]
+    offsets = {"ux": 1, "ui": 2}
+    if todo:
+        say(f"{jid} #{job['issue']}: reviewing — {', '.join(todo)}")
+        with ThreadPoolExecutor(max_workers=len(todo)) as pool:
+            futures = {r: pool.submit(agent, r, jid, round_n=n,
+                                      port=port_for(jid, offsets[r]) if r in offsets else None)
+                       for r in todo}
+            for r, fut in futures.items():
+                ok, out, err = fut.result()
+                if not ok:
+                    return fail(job, f"reviewer {r} failed: {err or out}")
+    job_cmd("sync", jid)
+    job = load(jid)
+    verdicts = job["reviews"]
+    say(f"{jid} #{job['issue']}: round {n} " + " ".join(f"{k}:{v}" for k, v in verdicts.items()))
+    changes = [r for r, v in verdicts.items() if v == "CHANGES"]
+    if len(changes) > 1 and not (JOBS / jid / f"round-{n}" / "findings.md").exists():
+        say(f"{jid} #{job['issue']}: {len(changes)} lenses disagree — reconciling")
+        ok, out, err = agent("reconciler", jid, round_n=n)
+        if not ok:
+            return fail(job, f"reconciler failed: {err or out}")
+    target = "build" if changes else "approve"
+    moved, _, err = job_cmd("advance", jid, target)
+    if not moved and changes:
+        moved, _, err = job_cmd("advance", jid, "needs-human")   # rounds exhausted
+    if not moved:
+        return fail(job, err)
+    return True
+
+
+def do_approve(job):
+    jid = job["id"]
+    ok, out, err = agent("approver", jid, f"PR: #{job['pr']}. Final round: {job['round']}.",
+                         round_n=job["round"])
+    if not ok:
+        return fail(job, f"approver failed: {err or out}")
+    decision = (first_line(jid, "decision.md") or "").strip()
+    if decision == "APPROVE":
+        moved, _, err = job_cmd("advance", jid, "merging")
+        if not moved:
+            return fail(job, err)
+        return do_merging(load(jid))
+    moved, _, err = job_cmd("advance", jid, "needs-human")
+    if not moved:
+        return fail(job, err)
+    say(f"{jid} #{job['issue']}: ESCALATE → needs-human")
+    return True
+
+
+def do_merging(job):
+    jid = job["id"]
+    ok, out, err = job_cmd("merge", jid)
+    say(f"{jid} #{job['issue']}: {out or err}")
+    return True
+
+
+STAGES = {
+    "intake": do_intake, "spec": do_spec, "build": do_build, "gate": do_gate,
+    "review": do_review, "approve": do_approve, "merging": do_merging,
+}
+
+
+# ---- The queue -------------------------------------------------------------
+
+
+def queue_rows():
+    ok, out, err = job_cmd("queue")
+    if not ok:
+        print(f"run: queue failed: {err}", file=sys.stderr)
+        sys.exit(1)
+    rows = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 5:
+            rows.append(dict(zip(("action", "issue", "job", "stage", "note"), parts)))
+    return rows
+
+
+def start(row):
+    """Create the job if it has none, then drive it."""
+    job_id = row["job"]
+    if row["action"] == "new":
+        ok, out, err = job_cmd("create", row["issue"])
+        if not ok:
+            say(f"issue #{row['issue']}: can't start — {err}")
+            return
+        job_id = out.strip()
+        say(f"issue #{row['issue']}: created {job_id}")
+    try:
+        drive(job_id)
+    except Exception as e:                      # one job's crash must not end the run
+        say(f"{job_id}: crashed — {type(e).__name__}: {e}")
+
+
+def main(argv):
+    global PROFILE
+    if argv and argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return
+    if "--profile" in argv:
+        i = argv.index("--profile")
+        PROFILE = ["--profile", argv[i + 1]]
+        del argv[i:i + 2]
+    once = "--once" in argv
+    argv = [a for a in argv if a != "--once"]
+    plan = "--plan" in argv
+    argv = [a for a in argv if a != "--plan"]
+
+    if plan:
+        for row in queue_rows():
+            print("\t".join(row.values()))
+        return
+
+    if argv and argv[0].isdigit():
+        rows = [r for r in queue_rows() if r["issue"] == argv[0]]
+        if not rows:
+            print(f"run: issue #{argv[0]} isn't in the queue", file=sys.stderr)
+            sys.exit(1)
+        if rows[0]["action"] not in {"new", "resume"}:
+            print(f"run: issue #{argv[0]} is {rows[0]['action']}: {rows[0]['note']}", file=sys.stderr)
+            sys.exit(1)
+        start(rows[0])
+        return
+
+    concurrency = CONFIG["concurrency"]
+    seen_halt = False
+    while True:
+        rows = queue_rows()
+        halts = [r for r in rows if r["action"] == "halt"]
+        if halts and not seen_halt:
+            seen_halt = True
+            for r in halts:
+                say(f"HALT: {r['note']}")
+        runnable = [r for r in rows if r["action"] in {"new", "resume"}]
+        if not runnable:
+            break
+        say(f"starting {len(runnable)} job(s), {concurrency} at a time")
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            list(pool.map(start, runnable))
+        if once:
+            break
+
+    ok, out, _ = job_cmd("summary")
+    print()
+    print(out)
+    waiting = [r for r in queue_rows() if r["action"] == "wait"]
+    if waiting:
+        print("\nwaiting on a human:")
+        for r in waiting:
+            print(f"  #{r['issue']} {r['job']}: {r['note']}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
