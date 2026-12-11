@@ -1,7 +1,7 @@
 /factory/jobs/
 /.worktrees/
 /.factory-runtime/
-/.opencode/
+/.opencode/agent/
 __pycache__/
 /factory/.issues.lock
 .env

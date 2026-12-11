@@ -407,6 +407,21 @@ def _():
         "install.sh ignores the house skills; they are meant to be committed"
 
 
+@check("everything the installer copies is actually committed to this repo")
+def _():
+    import subprocess
+    sh = read(REPO / "install.sh")
+    files = re.search(r"FILES=\((.*?)\n\)", sh, re.S).group(1).split()
+    tracked = subprocess.run(["git", "ls-files"], cwd=REPO, capture_output=True, text=True)
+    if tracked.returncode != 0:
+        return                                   # not a git checkout: nothing to check
+    have = set(tracked.stdout.split())
+    # A file the installer fetches but git never committed makes the install fail
+    # on the first fetch, as `/.opencode/` once hid the slash commands.
+    missing = sorted(f for f in files if f not in have)
+    assert not missing, f"install.sh copies files that are not committed: {missing}"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:
