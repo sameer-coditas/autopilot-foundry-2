@@ -435,6 +435,27 @@ def _():
     assert not missing, f"install.sh copies files that are not committed: {missing}"
 
 
+@check("the dashboard uses Sunset's token values, and they match the skill's")
+def _():
+    dash = read(FACTORY / "dashboard.html")
+    assert "@coditas-ai/sunset-ui" in dash, "the dashboard does not say where its tokens come from"
+    tokens = (FACTORY / "skills" / "sunset-ui" / "reference" / "tokens.md")
+    if not tokens.exists():
+        return                       # an installed repo keeps the skill elsewhere
+    ref = read(tokens)
+    # Spot-check the values that carry the look. A Sunset release that moves
+    # one of these should fail here rather than quietly drift on the board.
+    for name, value in (("neutral-100", "#F2F2EF"), ("slate-950", "#070F1A"),
+                        ("blue-500", "#4A93FF"), ("cyan-800", "#1E5F66"),
+                        ("pink-600", "#D02F78"), ("red-600", "#B24034")):
+        assert f"`{value}`" in ref, f"Sunset no longer defines {name} as {value}"
+        assert value in dash, f"the dashboard does not use Sunset's {name} ({value})"
+    assert "--radius-card: 24px" in dash, "the dashboard lost Sunset's 24px card radius"
+    # Sunset components are sealed, and this page is static HTML: it may read
+    # Sunset's values but must never define a --sunset-* variable.
+    assert "--sunset-" not in dash, "the dashboard defines a --sunset-* variable; those are Sunset's"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:
