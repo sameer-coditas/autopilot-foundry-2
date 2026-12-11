@@ -5,7 +5,7 @@ repo. Copy what's generic, work out what's repo-specific, verify it, and report.
 Work in the repo's root. Don't clone this repository.
 
 The source is the folder the user pointed you at. On GitHub, read files from
-`https://raw.githubusercontent.com/sameer-coditas/autopilot-foundry-2/main/<path>`.
+`the repo, with `gh api repos/sameer-coditas/autopilot-foundry-2/contents/<path> -H "Accept: application/vnd.github.raw"``.
 
 You are most likely running inside **opencode**. Nothing here needs Claude Code,
 and the installed factory never calls an Anthropic model.
@@ -67,7 +67,7 @@ There is a script that does exactly this and nothing else. Prefer it; it is
 the same file list, and it cannot mistype a path:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sameer-coditas/autopilot-foundry-2/main/install.sh | bash
+gh api repos/sameer-coditas/autopilot-foundry-2/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
 ```
 
 It copies the files, appends the runtime paths to `.gitignore`, sets
@@ -77,9 +77,9 @@ step 2's remaining items.
 Doing it by hand instead:
 
 ```bash
-SRC=https://raw.githubusercontent.com/sameer-coditas/autopilot-foundry-2/main
+REPO=sameer-coditas/autopilot-foundry-2
 for f in <the paths above>; do
-  mkdir -p "$(dirname "$f")" && curl -fsSL "$SRC/$f" -o "$f"
+  mkdir -p "$(dirname "$f")" && gh api "repos/$REPO/contents/$f" -H "Accept: application/vnd.github.raw" > "$f"
 done
 chmod +x factory/bin/* factory/checks.sh
 ```

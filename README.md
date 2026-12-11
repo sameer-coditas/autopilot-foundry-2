@@ -39,9 +39,13 @@ below happens there.
 ```bash
 unset GH_TOKEN GITHUB_TOKEN
 cd <your-fork>
-curl -fsSL https://raw.githubusercontent.com/sameer-coditas/autopilot-foundry-2/main/install.sh | bash
+gh api repos/sameer-coditas/autopilot-foundry-2/contents/install.sh \
+  -H "Accept: application/vnd.github.raw" | bash
 git add -A && git commit -m "Install the software factory" && git push
 ```
+
+`gh`, not `curl`: the factory repo is private, so `raw.githubusercontent.com`
+returns 404 without auth. `gh` is already authenticated.
 
 The installer preflights your tools, copies the factory in, gitignores what it
 writes at runtime, works out your repo's real test/lint/build commands and

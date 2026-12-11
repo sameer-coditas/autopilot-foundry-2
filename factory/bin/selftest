@@ -366,13 +366,22 @@ def _():
         assert "claude" not in model, f"models.json routes an agent to {model}"
 
 
-@check("the house skills are installable and the agents that need them know")
+def is_source_repo():
+    """True in the factory's own repo, false in a repo it was installed into.
+
+    The source carries install.sh and factory/skills/; an installed repo carries
+    neither — its skills live where opencode looks, .opencode/skill/.
+    """
+    return (REPO / "install.sh").exists()
+
+
+@check("the house skills are installed where opencode looks, and the agents know")
 def _():
-    skills = FACTORY / "skills"
-    assert skills.is_dir(), "factory/skills/ is missing"
+    here = (FACTORY / "skills") if is_source_repo() else (REPO / ".opencode" / "skill")
+    assert here.is_dir(), f"{here.relative_to(REPO)}/ is missing"
     for name in ("potato", "sunset-ui"):
-        md = skills / name / "SKILL.md"
-        assert md.exists(), f"no factory/skills/{name}/SKILL.md"
+        md = here / name / "SKILL.md"
+        assert md.exists(), f"no {md.relative_to(REPO)}"
         head = read(md).split("---")[1]
         assert re.search(r"^name:\s*" + re.escape(name), head, re.M), \
             f"{name}/SKILL.md frontmatter name does not match its directory"
@@ -394,8 +403,10 @@ def _():
             assert name in body, f"{agent}.md does not name the {name} skill"
 
 
-@check("install.sh ships the house skills and keeps them out of the repo")
+@check("install.sh ships the house skills into the repo")
 def _():
+    if not is_source_repo():
+        return                      # only the factory's own repo has install.sh
     sh = read(REPO / "install.sh")
     assert "factory/skills" in sh, "install.sh never installs the house skills"
     assert ".opencode/skill" in sh, "install.sh does not put them where opencode looks"
@@ -410,6 +421,8 @@ def _():
 @check("everything the installer copies is actually committed to this repo")
 def _():
     import subprocess
+    if not is_source_repo():
+        return                      # nothing to publish from an installed repo
     sh = read(REPO / "install.sh")
     files = re.search(r"FILES=\((.*?)\n\)", sh, re.S).group(1).split()
     tracked = subprocess.run(["git", "ls-files"], cwd=REPO, capture_output=True, text=True)
