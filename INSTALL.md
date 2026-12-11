@@ -206,7 +206,7 @@ Find the problem statement first: `PROBLEM.md`, `PROBLEM_STATEMENT.md`,
 
 1. `bash factory/checks.sh` exits 0, in the project root, on the base branch.
    If it fails there, the factory can never pass a job.
-2. `factory/bin/selftest` prints `23/23 contract checks passed`. It asserts the
+2. `factory/bin/selftest` prints `26/26 contract checks passed`. It asserts the
    agreements between the prompts, the scripts and the config — a drift here is
    silent otherwise.
 3. `factory/bin/issues check` reports 0 problems.

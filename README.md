@@ -298,7 +298,11 @@ factory/
   bin/route                       risk + surfaces → the job's reviewers and models
   bin/selftest                    contract tests across prompts, scripts and config
   dashboard.html                  the board and the analytics
-.env.example                      copy to .env; your OpenRouter key
+  skills/                         the house skills: potato, sunset-ui
+.opencode/command/                /factory, /factory-plan, /factory-status
+.env.example                      only needed for the openrouter profile
+install.sh                        the installer the one-liner runs
+INSTALL.md                        instructions for an installing agent
 docs/RUNBOOK.md                   presenting it live: narration and failure modes
 docs/MINDMAP.md                   the pipeline, three ways
 docs/mindmap.mmd                  the mind map source, paste-ready
@@ -351,7 +355,7 @@ promises a first line and a script parses it; a config names a role and a prompt
 file must exist for it. Nothing fails loudly when one side drifts.
 
 ```bash
-factory/bin/selftest -v    # 23 checks
+factory/bin/selftest -v    # 26 checks
 ```
 
 It asserts the job header `bin/agent` builds, the first lines every prompt
@@ -396,10 +400,21 @@ passed (2/2 tests) and the code reviewer returned `VERDICT: PASS`. The job cost
 | builder | deepseek-v4.1-flash-free | 10 / 20 | 16.1k |
 | reviewer-code | iceman-free | 5 / 10 | 11.0k |
 
-Not yet exercised: **draft PR creation and `gh pr merge`**, which need a real
-GitHub remote. The test run used a local bare repo, so `gh pr list` correctly
-refused the build→gate move. The approver and merge paths carry over from the
-reference factory and are untested here.
+**Rehearsed against real GitHub on the same day**, on a private repo: the full
+path ran end to end and **merged PR #1** — draft PR creation, the review round,
+`gh pr merge`, branch cleanup, and the issue flipping to `done`.
+
+```
+intake ACCEPT → spec → build round 1 READY → gate
+GATE: PASS · reviewing — code · round 1 code:PASS · merged PR #1
+
+job                      issue  stage   round  pr  tokens  cost   tests  time
+001-mark-tasks-done-and  #1     merged  1      #1  78.6k   $0.00  7/7    4m
+```
+
+Still untested: **`gh repo fork`**, since the rehearsal used a repo that was
+already ours. It is one command in `bin/bootstrap`, and the normal flow forks by
+hand anyway.
 
 Run the first real issue with `concurrency: 1` and read the PR before you trust
 it.
