@@ -461,6 +461,26 @@ def _():
     assert not defined, f"the dashboard defines Sunset's own variables: {sorted(set(defined))}"
 
 
+@check("one unreadable job folder cannot take the whole dashboard down")
+def _():
+    dash = read(FACTORY / "dashboard.html")
+    fn = re.search(r"async function loadJobs\(\)\s*\{(.*?)\n\}", dash, re.S)
+    assert fn, "loadJobs is gone from the dashboard"
+    body = fn.group(1)
+    # factory/jobs/ also holds folders that are not jobs: bin/agent records a
+    # planner call under the id it was given, before any job exists.
+    assert "catch" in body and "filter(Boolean)" in body, \
+        "loadJobs does not skip a folder without a readable job.json"
+
+
+@check("the dashboard names no model the factory does not run")
+def _():
+    dash = read(FACTORY / "dashboard.html")
+    chrome = dash[dash.index("</style>"):]           # markup and script, not the token comments
+    for gone in ("fable", "opus", "sonnet", "haiku"):
+        assert gone not in chrome, f"the dashboard still names the Claude model {gone!r}"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:
