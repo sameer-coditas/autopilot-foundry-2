@@ -453,7 +453,12 @@ def _():
     assert "--radius-card: 24px" in dash, "the dashboard lost Sunset's 24px card radius"
     # Sunset components are sealed, and this page is static HTML: it may read
     # Sunset's values but must never define a --sunset-* variable.
-    assert "--sunset-" not in dash, "the dashboard defines a --sunset-* variable; those are Sunset's"
+    # A *declaration*, not a mention: the comments name these variables to say
+    # the page never sets one.
+    css = dash.split("</style>")[0]
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    defined = re.findall(r"(--sunset-[a-z0-9-]+)\s*:", css)
+    assert not defined, f"the dashboard defines Sunset's own variables: {sorted(set(defined))}"
 
 
 def main(verbose):
