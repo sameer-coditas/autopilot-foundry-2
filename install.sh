@@ -2,7 +2,10 @@
 # Install the software factory into the repo you are standing in.
 #
 #   cd my-forked-repo
-#   curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install.sh | bash
+#   gh api repos/OWNER/REPO/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
+#
+# (`gh`, not `curl`: the factory repo is private, so raw.githubusercontent.com
+#  404s for an unauthenticated fetch. `gh` is already authenticated.)
 #
 # Options (after `| bash -s --`, or directly when running the file):
 #   --plan            also run the planner: problem statement -> factory/issues.md
@@ -15,7 +18,7 @@
 # it is safe: it overwrites the factory's own files and leaves everything else.
 set -euo pipefail
 
-REPO_RAW="${FACTORY_URL:-https://raw.githubusercontent.com/sameer-coditas/autopilot-foundry-2/main}"
+FACTORY_REPO="${FACTORY_REPO:-sameer-coditas/autopilot-foundry-2}"
 SRC="${FACTORY_SRC:-}"
 DO_PLAN=0
 PROBLEM=""
@@ -110,14 +113,21 @@ fi
 
 echo
 echo "[1/6] copying the factory in"
+# Over the network: ONE authenticated tarball, not 27 requests. The factory repo
+# is private, so raw.githubusercontent.com is not an option.
+if [ -z "$SRC" ]; then
+  TMP="$(mktemp -d)"
+  trap 'rm -rf "$TMP"' EXIT
+  gh api "repos/$FACTORY_REPO/tarball" > "$TMP/f.tgz" 2>/dev/null \
+    || die "could not read $FACTORY_REPO. Check \`gh auth status\` and that you can see that repo."
+  tar -xzf "$TMP/f.tgz" -C "$TMP" || die "could not unpack the factory archive"
+  SRC="$(find "$TMP" -maxdepth 1 -type d -name '*-*' | head -1)"
+  [ -d "$SRC/factory" ] || die "$FACTORY_REPO does not look like the factory"
+fi
 for f in "${FILES[@]}"; do
+  [ -f "$SRC/$f" ] || die "missing from the factory: $f"
   mkdir -p "$(dirname "$f")"
-  if [ -n "$SRC" ]; then
-    [ -f "$SRC/$f" ] || die "missing in \$FACTORY_SRC: $f"
-    cp "$SRC/$f" "$f"
-  else
-    curl -fsSL "$REPO_RAW/$f" -o "$f" || die "could not fetch $f from $REPO_RAW"
-  fi
+  cp "$SRC/$f" "$f"
 done
 chmod +x factory/bin/* factory/checks.sh
 say "${#FILES[@]} files"
@@ -127,28 +137,10 @@ say "${#FILES[@]} files"
 # House skills: Coditas's internal references. opencode loads only their name and
 # description into context (~185 tokens for both) and reads the bodies on demand,
 # so they are cheap to carry and free when the repo does not use them.
-if [ -n "$SRC" ] && [ -d "$SRC/factory/skills" ]; then
+if [ -d "$SRC/factory/skills" ]; then
   mkdir -p .opencode/skill
   cp -R "$SRC"/factory/skills/. .opencode/skill/
-  say "house skills: $(ls .opencode/skill | tr '\n' ' ')"
-elif [ -z "$SRC" ]; then
-  # A skill is a directory of many files (sunset-ui alone is 107 components), so
-  # fetch the archive rather than guessing filenames. `gh` is already
-  # authenticated by the preflight, which also covers a private factory repo.
-  slug="$(printf '%s' "$REPO_RAW" | sed -E 's#.*/([^/]+/[^/]+)/[^/]+/?$#\1#')"
-  tmp="$(mktemp -d)"
-  if gh api "repos/$slug/tarball" > "$tmp/f.tgz" 2>/dev/null \
-     && tar -xzf "$tmp/f.tgz" -C "$tmp" 2>/dev/null; then
-    root="$(find "$tmp" -maxdepth 1 -type d -name '*-*' | head -1)"
-    if [ -d "$root/factory/skills" ]; then
-      mkdir -p .opencode/skill
-      cp -R "$root"/factory/skills/. .opencode/skill/
-      say "house skills: $(ls .opencode/skill | tr '\n' ' ')($(find .opencode/skill -type f | wc -l | tr -d ' ') files)"
-    fi
-  else
-    say "house skills: skipped (could not read $slug; they are optional)"
-  fi
-  rm -rf "$tmp"
+  say "house skills: $(ls .opencode/skill | tr '\n' ' ')($(find .opencode/skill -type f | wc -l | tr -d ' ') files)"
 fi
 
 echo
