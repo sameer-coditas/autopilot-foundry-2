@@ -125,12 +125,11 @@ if [ -z "$SRC" ]; then
   SRC="$(find "$TMP" -maxdepth 1 -type d -name '*-*' | head -1)"
   [ -d "$SRC/factory" ] || die "$FACTORY_REPO does not look like the factory"
 fi
-# Yours, not the factory's, and both are usually uncommitted:
-#   issues.md   the queue
-#   models.json the model and step-cap tuning, which depends on this codebase
-# Overwriting either on re-install silently destroys real work. To take the
-# factory's version of one, delete your copy and re-run.
-KEEP=(factory/issues.md factory/models.json)
+# The queue is this repo's own data and the factory cannot regenerate it, so a
+# re-install never overwrites it. Everything else — models.json included — comes
+# from the factory repo, which is the single source of truth: tune step caps
+# there and re-install, never by editing the installed copy.
+KEEP=(factory/issues.md)
 for f in "${FILES[@]}"; do
   [ -f "$SRC/$f" ] || die "missing from the factory: $f"
   skip=

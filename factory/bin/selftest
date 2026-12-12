@@ -583,8 +583,13 @@ def _():
     if not is_source_repo():
         return
     sh = read(REPO / "install.sh")
-    assert "KEEP=(" in sh and "factory/issues.md" in sh.split("KEEP=(")[1][:80], \
+    keep = sh.split("KEEP=(")[1].split(")")[0]
+    assert "factory/issues.md" in keep, \
         "install.sh copies factory/issues.md unconditionally, so a re-install destroys the queue"
+    # Everything else comes from the factory repo, which is the only source of
+    # truth: a second KEEP entry means an installed copy can drift forever.
+    assert keep.split() == ["factory/issues.md"], \
+        f"only the queue may survive a re-install; KEEP also holds {keep.split()[1:]}"
 
 
 @check("bin/run stops instead of retrying a job that makes no progress")

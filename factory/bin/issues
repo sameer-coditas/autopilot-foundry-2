@@ -21,6 +21,7 @@ so the template at the bottom of the file is not an issue.
 import fcntl
 import json
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -150,6 +151,32 @@ class Lock:
         self.fh.close()
 
 
+def commit_queue(why):
+    """Commit factory/issues.md on its own, right after it changes.
+
+    The queue is the factory's state and it lives in one file. Left uncommitted
+    it is one `git checkout` or re-install away from gone, and it has been.
+    Committing the path directly leaves the index and every other change alone,
+    so this never picks up work in progress.
+
+    Best effort: a repo mid-merge, or nothing to commit, is not a reason to fail
+    the move the caller just made.
+    """
+    if not CONFIG.get("commit_queue", True):
+        return
+    rel = CONFIG["issues_file"]
+    try:
+        changed = subprocess.run(["git", "status", "--porcelain", "--", rel],
+                                 cwd=REPO, capture_output=True, text=True)
+        if changed.returncode != 0 or not changed.stdout.strip():
+            return                                   # not a repo, or nothing to record
+        subprocess.run(["git", "commit", "--quiet", "--no-verify",
+                        "-m", f"factory: {why}", "--", rel],
+                       cwd=REPO, capture_output=True, text=True)
+    except Exception as e:
+        print(f"issues: could not commit the queue: {type(e).__name__}: {e}", file=sys.stderr)
+
+
 def rewrite(issue_id, mutate):
     """Apply `mutate(block_lines) -> block_lines` to one issue's block, atomically."""
     with Lock():
@@ -178,6 +205,7 @@ def cmd_set(issue_id, status):
         return [block[0], f"status: {status}"] + block[1:]
 
     rewrite(issue_id, mutate)
+    commit_queue(f"issue #{issue_id} is {status}")
     print(f"#{issue_id}: status {status}")
 
 
@@ -195,6 +223,7 @@ def cmd_comment(issue_id, body, author=FACTORY_AUTHOR):
         return block + entry + [""]
 
     rewrite(issue_id, mutate)
+    commit_queue(f"comment on issue #{issue_id} by {author}")
     print(f"#{issue_id}: comment by {author}")
 
 

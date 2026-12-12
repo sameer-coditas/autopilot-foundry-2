@@ -4,6 +4,7 @@
   "base_branch": "main",
   "merge_method": "merge",
   "issues_file": "factory/issues.md",
+  "commit_queue": true,
   "statuses": {
     "queue": "queued",
     "needs_info": "needs-info",
