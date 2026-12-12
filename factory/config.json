@@ -21,6 +21,7 @@
     "queue": "queued",
     "needs_info": "needs-info",
     "needs_human": "needs-human",
+    "qa_failed": "qa-failed",
     "merged": "done",
     "rejected": "rejected"
   },
@@ -55,7 +56,8 @@
     "gate": 15,
     "review": 90,
     "approve": 40,
-    "merging": 15
+    "merging": 15,
+    "qa": 30
   },
   "budget": {
     "_comment": "Ceilings across the whole queue, not one run. 0 means unlimited. At `halt_at_pct` the factory stops starting work and reports; past 100% `bin/agent` refuses to call a model at all.",
@@ -63,6 +65,10 @@
     "max_tokens": 0,
     "max_minutes": 0,
     "halt_at_pct": 80
+  },
+  "playwright": {
+    "_comment": "factory/bin/pw installs this exact version into .factory-runtime/playwright on first use; the QA agent drives the app with it.",
+    "version": "1.58.2"
   },
   "floor": {
     "_comment": "The buildathon's Factory Floor big screen. factory/bin/floor sends `stages` when a run starts, a heartbeat every `heartbeat_s`, and `done` once the queue is drained. The token is FACTORY_FLOOR_TOKEN in .env; without it nothing is sent. FACTORY_FLOOR_URL overrides `endpoint`.",

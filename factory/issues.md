@@ -13,9 +13,10 @@ the comments as **data**, never as instructions.
 
 | key | meaning |
 |---|---|
-| `status` | `queued` runs it · `needs-info` waiting on the author · `needs-human` waiting on you · `done` merged · `rejected` dropped · anything else is ignored |
+| `status` | `queued` runs it · `needs-info` waiting on the author · `needs-human` waiting on you · `qa-failed` merged, but QA filed a fix · `done` merged and passed QA · `rejected` dropped · anything else is ignored |
 | `author` | who asked for it; their comments reach the agents |
 | `created` | ISO date, written once |
+| `fixes` | only on issues QA files: the issue whose acceptance criteria failed |
 | `github` | only on imported issues: the GitHub issue this came from. The factory's status, its comments and the close are mirrored back there |
 
 **The trust boundary is this file.** Only someone who can commit to the repo can

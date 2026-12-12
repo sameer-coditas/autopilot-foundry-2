@@ -8,12 +8,12 @@ Usage:
   issues list                    one line per issue: id  status  title
   issues view <id>               the issue as JSON (body, comments, status)
   issues render <id>             the issue as quoted data, for jobs/<id>/issue.md
-  issues set <id> <status>       queued | needs-info | needs-human | done | rejected
+  issues set <id> <status>       queued | needs-info | needs-human | qa-failed | done | rejected
   issues comment <id> [<author> [<created>]]
                                  append a comment; body on stdin. `created` keeps a
                                  copied comment's original timestamp, which is how
                                  factory/bin/github knows it already copied it
-  issues add <author> <title> [--github <n>]
+  issues add <author> <title> [--fixes <id>] [--github <n>]
                                  append a new `queued` issue, body on stdin; prints its id
   issues replied <id>            exit 0 if the author replied after the factory's last comment
   issues check                   parse the file and report problems
@@ -232,17 +232,20 @@ def cmd_comment(issue_id, body, author=FACTORY_AUTHOR, created=None):
     print(f"#{issue_id}: comment by {author}")
 
 
-def cmd_add(author, title, body, github=None):
+def cmd_add(author, title, body, fixes=None, github=None):
     """Append a new `queued` issue after the last one; print its id.
 
-    factory/bin/github imports labelled GitHub issues this way, so the bridge
-    never writes the queue file itself. Hand-written issues are still added by
+    The factory's QA files the bugs it finds this way (`fixes`), and
+    factory/bin/github imports labelled GitHub issues this way (`github`), so
+    neither writes the queue file itself. Hand-written issues are still added by
     editing the file. The new block goes right after the last issue's `---`
     rule, so it lands above the commented-out template.
     """
     title, body = " ".join(title.split()), safe_block_text(body).strip()
     if not title or not body:
         die("an issue needs a title and a body (on stdin)")
+    if fixes is not None:
+        get(fixes)                                    # dies when there is no such issue
     if github is not None and not str(github).isdigit():
         die(f"--github wants an issue number, not {github!r}")
     with Lock():
@@ -252,6 +255,8 @@ def cmd_add(author, title, body, github=None):
         new_id = max((i["id"] for i in issues), default=0) + 1
         block = [f"## [{new_id}] {title}", f"status: {STATUSES['queue']}",
                  f"author: {author}", f"created: {now()[:10]}"]
+        if fixes is not None:
+            block.append(f"fixes: {int(fixes)}")
         if github is not None:
             block.append(f"github: {int(github)}")
         block += [""] + body.splitlines() + ["", "---", ""]
@@ -361,7 +366,7 @@ def main(argv):
         flags = {}
         rest = args[2:]
         while rest:
-            if rest[0] != "--github" or len(rest) < 2:
+            if rest[0] not in {"--fixes", "--github"} or len(rest) < 2:
                 die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
             flags[rest[0].lstrip("-")] = rest[1]
             rest = rest[2:]

@@ -88,7 +88,7 @@ def port_for(job_id, offset):
 # ---- One job, from wherever it is to wherever it stops ---------------------
 
 
-DONE = {"merged", "rejected", "needs-info", "needs-human"}
+DONE = {"merged", "rejected", "needs-info", "needs-human", "qa-failed"}
 
 
 def drive(job_id):
@@ -313,12 +313,38 @@ def do_merging(job):
     jid = job["id"]
     ok, out, err = job_cmd("merge", jid)
     say(f"{jid} #{job['issue']}: {out or err}")
+    return True if ok else fail(job, err)
+
+
+def do_qa(job):
+    """Run the merged base branch and check the spec in a browser.
+
+    PASS → merged (Done). FAIL → qa-failed, and bin/job files the bug as a new
+    queued issue, which this run's next queue pass picks up. BLOCKED → needs-human.
+    """
+    jid = job["id"]
+    ok, out, err = job_cmd("qa", jid)
+    if not ok:
+        return fail(job, f"could not prepare QA: {err}")
+    say(f"{jid} #{job['issue']}: {out}")
+    ok, out, err = agent("qa", jid, port=port_for(jid, 3))
+    if not ok:
+        return fail(job, f"qa failed: {err or out}")
+    verdict = (first_line(jid, "qa.md") or "").removeprefix("QA:").strip()
+    target = {"PASS": "merged", "FAIL": "qa-failed", "BLOCKED": "needs-human"}.get(verdict)
+    if not target:
+        return fail(job, f"qa.md starts with {verdict!r}, not a QA verdict")
+    moved, _, err = job_cmd("advance", jid, target)
+    if not moved:
+        return fail(job, err)
+    fix = (load(jid).get("qa") or {}).get("fix_issue")
+    say(f"{jid} #{job['issue']}: QA {verdict} → {target}" + (f"; filed issue #{fix}" if fix else ""))
     return True
 
 
 STAGES = {
     "intake": do_intake, "spec": do_spec, "build": do_build, "gate": do_gate,
-    "review": do_review, "approve": do_approve, "merging": do_merging,
+    "review": do_review, "approve": do_approve, "merging": do_merging, "qa": do_qa,
 }
 
 
