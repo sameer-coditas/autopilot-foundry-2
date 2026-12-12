@@ -553,8 +553,9 @@ def _():
     # conflict only exists in the merge.
     assert "merge_commit_sha" in text, \
         "the workflow checks the branch tip, not the commit the merge would create"
-    sh = read(REPO / "install.sh")
-    assert ".github/workflows/factory-checks.yml" in sh, "install.sh does not ship the workflow"
+    if is_source_repo():
+        sh = read(REPO / "install.sh")
+        assert ".github/workflows/factory-checks.yml" in sh, "install.sh does not ship the workflow"
 
 
 def main(verbose):
