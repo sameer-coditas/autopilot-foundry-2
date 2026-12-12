@@ -57,6 +57,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/models.json                     which model runs each agent, and what it costs
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
 <repo>/factory/bin/issues                      the only writer of issues.md
+<repo>/factory/bin/problem                     the problem statement (even a PDF) as text
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/agent                       runs one agent on its model; records the tokens
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
