@@ -329,6 +329,24 @@ def _():
         ".env.example looks like it contains a real key"
 
 
+@check("a profile switches the provider too, and fallbacks run where they are served")
+def _():
+    src = read(BIN / "agent")
+    assert 'cfg["provider"] = prof["provider"]' in src, \
+        "bin/agent merges a profile's models but keeps the default provider"
+    assert "def fallback_provider" in src and "fallback_provider(cfg)" in src, \
+        "bin/agent runs a fallback on the primary's provider even when one is configured"
+    assert "*PROFILE" in read(BIN / "run").split("def do_intake", 1)[1].split("\ndef ", 1)[0], \
+        "bin/run routes reviewers without the profile, so they run on the wrong provider"
+    hosted = MODELS["provider"].get("fallback_provider")
+    if hosted:
+        rf = {k: v for k, v in MODELS.get("reviewer_fallbacks", {}).items() if not k.startswith("_")}
+        lenses = set(MODELS["reviewer_steps"])
+        assert lenses <= set(rf), f"no reviewer fallback for {sorted(lenses - set(rf))}"
+        for model in [*rf.values(), *(s.get("fallback") for s in MODELS["agents"].values())]:
+            assert model is None or model in MODELS["prices_usd_per_mtok"], f"no price for fallback {model}"
+
+
 @check("the step cap in models.json reaches the generated opencode agent file")
 def _():
     src = read(BIN / "agent")
@@ -551,8 +569,12 @@ def _():
     assert "pull_request" in text, "the workflow does not run on pull requests"
     # A PR's branch tip can be green while the merge result is not: the semantic
     # conflict only exists in the merge.
-    assert "merge_commit_sha" in text, \
+    # On pull_request, github.sha is the merge commit made for this run; the
+    # event's merge_commit_sha can still be the previous push's.
+    assert "pull_request.head.sha" not in text and "head_ref" not in text, \
         "the workflow checks the branch tip, not the commit the merge would create"
+    assert "merge_commit_sha ||" not in text, \
+        "the workflow can check out the previous push's merge commit instead of this one"
     if is_source_repo():
         sh = read(REPO / "install.sh")
         assert ".github/workflows/factory-checks.yml" in sh, "install.sh does not ship the workflow"

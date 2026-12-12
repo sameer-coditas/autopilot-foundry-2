@@ -245,7 +245,7 @@ unset GH_TOKEN GITHUB_TOKEN
 | A job sits in one stage | An agent died without replying | `factory/bin/job sweep` frees the slot and escalates it. `queue` does this for you |
 | `halt budget` | The queue hit the ceiling in `config.json` | Raise `budget.max_usd`, or let what is running finish |
 | `overlaps <job> on N file(s)` | Two branches touch the same files | Fine. Merge them one at a time; the second rebases |
-| A model errors twice | Primary and fallback both failed | Check `factory/jobs/<id>/usage.jsonl` for the real message. Switch profile: `factory/bin/run --profile openrouter` |
+| A model errors twice | Primary and fallback both failed | Check `factory/jobs/<id>/usage.jsonl` for the real message. Switch profile: `factory/bin/run --profile free` (opencode free tier) or `--profile openrouter` |
 | Everything is slow | Free models are slow and sometimes rate-limited | Drop `concurrency` to 1, or run one issue: `factory/bin/run <n>` |
 
 **If the whole run dies:** state is in files. `factory/bin/run` again picks every
