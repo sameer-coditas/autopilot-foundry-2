@@ -143,9 +143,44 @@ def do_spec(job):
     return True
 
 
+def sync_with_base(job):
+    """Bring the branch up to date with the base before building.
+
+    A job's worktree is cut when it reaches spec, and the base moves on while it
+    waits its turn. Merging only at merge time means the drift surfaces when no
+    agent is left to deal with it, and the job escalates on a conflict a builder
+    could have resolved. Do it here instead, where one can.
+
+    Returns None when the branch is current or merged cleanly, or the conflict
+    text for the builder to resolve.
+    """
+    jid = job["id"]
+    wt = job.get("worktree")
+    if not wt or not Path(wt).exists():
+        return None
+    base = CONFIG["base_branch"]
+    sh("git", "-C", wt, "fetch", "origin", base)
+    behind, out, _ = sh("git", "-C", wt, "rev-list", "--count", f"HEAD..origin/{base}")
+    if not behind or out.strip() in ("", "0"):
+        return None
+    ok, mout, merr = sh("git", "-C", wt, "merge", "--no-edit", f"origin/{base}")
+    if ok:
+        say(f"{jid}: merged {out.strip()} commit(s) from {base} into the branch")
+        return None
+    conflict = (mout + "\n" + merr).strip()
+    say(f"{jid}: {base} moved and conflicts with this branch — the builder will resolve it")
+    return conflict
+
+
 def do_build(job):
     jid, n = job["id"], job["round"]
+    conflict = sync_with_base(job)
     why = build_reason(job)
+    if conflict:
+        why = (f"FIRST: the base branch moved and merging it into this branch conflicts. "
+               f"Resolve every conflict in the worktree, keeping both sides' intent, then "
+               f"`git add` the resolved files and commit the merge. The conflict was:\n\n"
+               f"{conflict}\n\nTHEN: {why}")
     ok, out, err = agent("builder", jid, why, round_n=n, port=port_for(jid, 0))
     if not ok:
         return fail(job, f"builder failed: {err or out}")

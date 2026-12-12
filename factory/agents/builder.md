@@ -47,6 +47,13 @@ other jobs.
 
 - Run `cd <worktree> && git branch --show-current` first. It must print the
   branch from your prompt. If it doesn't, stop and write a BLOCKED build.md.
+- **When your prompt says the base branch conflicts with this one**, the
+  worktree is mid-merge: resolve it before anything else. Read both sides, keep
+  what each was trying to do — the base's change is already agreed work, and
+  yours is the spec — then `git add` each resolved file and commit the merge.
+  Never resolve by taking one side wholesale, and never `git checkout --ours`
+  or `--theirs` across a file you have not read. `git status` must be clean of
+  conflict markers before you build anything.
 - In round 1, run the setup AGENTS.md gives for a fresh checkout (installing
   dependencies, for example) in the worktree.
 - Match the surrounding code: its idioms, formatting, naming and imports. Keep

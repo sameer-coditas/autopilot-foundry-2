@@ -607,6 +607,19 @@ def _():
         assert spec["steps"] >= 10, f"{role} has only {spec['steps']} steps"
 
 
+@check("a build round starts from a branch that is current with the base")
+def _():
+    run = read(BIN / "run")
+    assert "def sync_with_base" in run, "bin/run never brings the base into the branch"
+    build = run[run.index("def do_build"):]
+    build = build[:build.index("\ndef ")]
+    assert "sync_with_base(job)" in build, \
+        "do_build does not sync with the base, so drift only surfaces at merge time"
+    assert "conflict" in build, "do_build syncs but does not hand the conflict to the builder"
+    assert "conflict" in read(AGENTS / "builder.md").lower(), \
+        "the builder is never told it may be handed a half-merged tree"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:
