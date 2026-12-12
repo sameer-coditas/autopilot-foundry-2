@@ -275,14 +275,48 @@ def usage_rows(job_id):
     return rows
 
 
+def _paid_rates():
+    """What each role would cost per MTok on the paid profile.
+
+    The default models are opencode's free tier, so every real cost is zero.
+    That is the point of the setup, but a zero tells you nothing about what the
+    work was worth. This prices the same tokens at the `openrouter` profile's
+    rate for the same role, which is the paid open-weight model we would
+    otherwise have used.
+    """
+    prof = (MODELS.get("profiles") or {}).get("openrouter")
+    if not isinstance(prof, dict):
+        return {}
+    prices = {**MODELS.get("prices_usd_per_mtok", {}), **prof.get("prices_usd_per_mtok", {})}
+    rates = {}
+    for role, spec in (prof.get("agents") or {}).items():
+        px = prices.get(spec.get("primary"))
+        if px:
+            rates[role] = px
+    for table in ("routing", "surface_reviewers"):
+        for group in (prof.get(table) or {}).values():
+            for lens, model in group.items():
+                px = prices.get(model)
+                if px and lens not in rates:
+                    rates[lens] = px
+    # the reviewer lenses are recorded under their lens name and their agent name
+    for lens in list(rates):
+        rates.setdefault(f"reviewer-{lens}", rates[lens])
+    return rates
+
+
 def usage_totals(job_id):
     """{cost_usd, tokens_in, tokens_out, tokens_total, calls, by_model, by_agent}."""
     rows = usage_rows(job_id)
-    out = {"cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0, "tokens_total": 0,
-           "calls": len(rows), "by_model": {}, "by_agent": {}}
+    rates = _paid_rates()
+    out = {"cost_usd": 0.0, "cost_if_paid_usd": 0.0, "tokens_in": 0, "tokens_out": 0,
+           "tokens_total": 0, "calls": len(rows), "by_model": {}, "by_agent": {}}
     for r in rows:
         tin, tout = int(r.get("tokens_in", 0)), int(r.get("tokens_out", 0))
         cost = float(r.get("cost_usd", 0.0))
+        px = rates.get(r.get("role")) or rates.get(r.get("agent"))
+        if px:
+            out["cost_if_paid_usd"] += (tin * px["input"] + tout * px["output"]) / 1e6
         out["cost_usd"] += cost
         out["tokens_in"] += tin
         out["tokens_out"] += tout
@@ -294,6 +328,7 @@ def usage_totals(job_id):
             slot["calls"] += 1
     out["tokens_total"] = out["tokens_in"] + out["tokens_out"]
     out["cost_usd"] = round(out["cost_usd"], 4)
+    out["cost_if_paid_usd"] = round(out["cost_if_paid_usd"], 4)
     return out
 
 
@@ -518,6 +553,7 @@ def sync(job):
         and not (round_dir(job) / "findings.md").exists()
     totals = usage_totals(job["id"])
     job["cost_usd"] = totals["cost_usd"]
+    job["cost_if_paid_usd"] = totals["cost_if_paid_usd"]
     job["tokens"] = {"in": totals["tokens_in"], "out": totals["tokens_out"],
                      "total": totals["tokens_total"], "calls": totals["calls"]}
     job["by_model"] = totals["by_model"]
@@ -743,7 +779,8 @@ def cmd_create(number):
         "worktree": str(REPO / ".worktrees" / job_id),
         "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
         "intake": None, "agents": None, "gate": None, "reviews": {},
-        "cost_usd": 0.0, "tokens": {"in": 0, "out": 0, "total": 0, "calls": 0},
+        "cost_usd": 0.0, "cost_if_paid_usd": 0.0,
+        "tokens": {"in": 0, "out": 0, "total": 0, "calls": 0},
         "by_model": {}, "by_agent": {}, "tests": None, "paths": [],
         "stalled": None, "needs_reconcile": False,
         "started": now(), "stage_since": now(), "ended": None,
@@ -914,8 +951,12 @@ def cmd_summary(args):
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
     tokens = sum(j.get("tokens", {}).get("total", 0) for j in jobs)
-    print(f"total {human_tokens(tokens)} tokens, ${sum(j['cost_usd'] for j in jobs):.2f} "
-          f"across {len(jobs)} job(s)")
+    paid = sum(j.get("cost_if_paid_usd", 0.0) for j in jobs)
+    line = (f"total {human_tokens(tokens)} tokens, ${sum(j['cost_usd'] for j in jobs):.2f} "
+            f"across {len(jobs)} job(s)")
+    if paid:
+        line += f"  ·  ${paid:.2f} on paid models"
+    print(line)
 
 
 def cmd_analytics():
@@ -941,6 +982,7 @@ def cmd_analytics():
         "tokens_in": sum(j.get("tokens", {}).get("in", 0) for j in jobs),
         "tokens_out": sum(j.get("tokens", {}).get("out", 0) for j in jobs),
         "cost_usd": round(sum(j["cost_usd"] for j in jobs), 4),
+        "cost_if_paid_usd": round(sum(j.get("cost_if_paid_usd", 0.0) for j in jobs), 4),
         "calls": sum(j.get("tokens", {}).get("calls", 0) for j in jobs),
         "by_model": by_model,
         "by_agent": by_agent,

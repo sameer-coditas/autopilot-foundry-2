@@ -501,6 +501,23 @@ def _():
         assert not clash, f"{name}() declares {sorted(clash)}, shadowing a helper it also calls"
 
 
+@check("a free run still reports what it would have cost")
+def _():
+    job = read(BIN / "job")
+    assert "def _paid_rates" in job, "bin/job cannot price a free run against the paid profile"
+    assert "cost_if_paid_usd" in job, "bin/job does not record the shadow cost"
+    prof = (MODELS.get("profiles") or {}).get("openrouter") or {}
+    prices = {**MODELS.get("prices_usd_per_mtok", {}), **prof.get("prices_usd_per_mtok", {})}
+    # Every role must have a paid equivalent with a real price, or the shadow
+    # cost silently under-reports the roles it cannot price.
+    for role, spec in (prof.get("agents") or {}).items():
+        px = prices.get(spec.get("primary"))
+        assert px and (px["input"] or px["output"]), \
+            f"the openrouter profile prices {role} at zero, so it adds nothing to the shadow cost"
+    assert "cost_if_paid_usd" in read(FACTORY / "dashboard.html"), \
+        "the dashboard never shows the shadow cost"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:

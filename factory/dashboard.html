@@ -482,7 +482,7 @@ function card(job, rounds) {
   const meta = [
     risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
     `<span title="tokens used by this issue">${human(tokens(job))} tok</span>`,
-    `<span>$${Number(job.cost_usd).toFixed(job.cost_usd < 1 ? 3 : 2)}</span>`,
+    `<span title="${job.cost_if_paid_usd ? `$${Number(job.cost_if_paid_usd).toFixed(3)} on paid models` : 'cost'}">$${Number(job.cost_usd).toFixed(job.cost_usd < 1 ? 3 : 2)}</span>`,
     t ? `<span class="${t.failed ? 'risk-high' : ''}" title="tests passed / total">${t.passed}/${t.total}</span>` : '',
     `<span>${elapsed(job)}</span>`,
   ].join('')
@@ -574,6 +574,9 @@ function renderAnalytics() {
   const byAgent = rollup('by_agent')
   const total = jobs.reduce((s, j) => s + tokens(j), 0)
   const cost = jobs.reduce((s, j) => s + Number(j.cost_usd || 0), 0)
+  // The default models are free, so cost is 0 by design. What the same tokens
+  // would have cost on the paid profile is the number worth reading.
+  const paid = jobs.reduce((s, j) => s + Number(j.cost_if_paid_usd || 0), 0)
   const calls = jobs.reduce((s, j) => s + Number(j.tokens?.calls || 0), 0)
   const tIn = jobs.reduce((s, j) => s + Number(j.tokens?.in || 0), 0)
   const tOut = jobs.reduce((s, j) => s + Number(j.tokens?.out || 0), 0)
@@ -588,7 +591,9 @@ function renderAnalytics() {
 
   const cards = [
     stat('Total tokens', human(total), `${human(tIn)} in · ${human(tOut)} out`),
-    stat('Total cost', `$${cost.toFixed(2)}`, `${calls} call${calls === 1 ? '' : 's'} · ${human(Math.round(perJob))}/issue`),
+    stat('Total cost', `$${cost.toFixed(2)}`,
+         paid ? `$${paid.toFixed(2)} if paid · ${calls} call${calls === 1 ? '' : 's'}`
+              : `${calls} call${calls === 1 ? '' : 's'} · ${human(Math.round(perJob))}/issue`),
     stat('Most tokens', hungriest ? esc(hungriest[0].split('/')[1] || hungriest[0]) : '—',
          hungriest ? `${human(hungriest[1].tokens)} · ${Math.round((100 * hungriest[1].tokens) / (total || 1))}% of all` : ''),
     stat('Most calls', busiest ? esc(busiest[0].split('/')[1] || busiest[0]) : '—',
