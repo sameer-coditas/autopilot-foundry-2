@@ -129,9 +129,12 @@ updates), and must exit non-zero on any failure.
 - `ports`: move `base` if the project already uses 5100–5199.
 
 **`factory/models.json`.** Every model assignment lives here; the agent prompts
-carry none. The default is opencode's free tier, which needs no key. Change it
-only if the user asks. If they want a paid provider, `profiles.openrouter` is
-ready and needs `OPENROUTER_API_KEY` in `.env` (copy `.env.example`).
+carry none. The default is the buildathon's hosted `qwen3-coder-next`, which
+needs the team token as `BUILDATHON_API_KEY` in `.env` (copy `.env.example`);
+each role falls back to an opencode free model when it fails. Without a token,
+run with `--profile free` (opencode's free tier, no key). Change it only if the
+user asks. If they want a paid provider, `profiles.openrouter` is ready and
+needs `OPENROUTER_API_KEY` in `.env`.
 
 Leave `steps` alone unless a job is genuinely running out of them. Input tokens
 are roughly steps × context, so the caps are the factory's main cost control.

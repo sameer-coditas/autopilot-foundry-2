@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""The second intake: GitHub issues, mirrored into factory/issues.md.
+
+The queue is still one file. This script is the bridge: it copies GitHub issues
+that carry the trigger label into factory/issues.md as ordinary issues, copies
+the author's replies in after them, and mirrors what the factory decides back to
+the GitHub issue as a label, a comment and a close. Everything downstream — the
+pipeline, the agents, the trust rules — is unchanged, because by the time a job
+exists the request is a local issue like any other.
+
+Why the label is the gate: anyone on the internet can open a GitHub issue, and
+the factory's trust boundary is that only someone who can commit to the repo can
+queue work. Applying a label needs triage access on the repo, so "labelled by a
+maintainer" is the same guarantee as "committed to issues.md". An unlabelled
+issue is never imported, no matter who opened it.
+
+Nothing here is state of its own: the mapping is the `github:` field on the
+local issue, imported comments are deduplicated by (author, timestamp), and
+pushed comments carry a hidden marker. Lose this script's output and re-running
+it changes nothing.
+
+Usage:
+  github sync [--dry-run]    pull, then push
+  github pull [--dry-run]    GitHub issues carrying the label → factory/issues.md
+  github push [--dry-run]    local status and factory comments → the GitHub issue
+  github check               is the bridge configured, authenticated and pointed at a repo?
+
+Disabled (`github_issues.enabled: false` in factory/config.json) every command
+is a silent no-op, so a file-only factory runs exactly as it did before.
+"""
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+BIN = FACTORY / "bin"
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+STATUS = CONFIG["statuses"]
+GH = {k: v for k, v in CONFIG.get("github_issues", {}).items() if not k.startswith("_")}
+ISSUES = str(BIN / "issues")
+LABEL_PREFIX = "factory:"
+MARKER = "<!-- factory-comment:{id}:{created} -->"
+TERMINAL = {STATUS["merged"], STATUS["rejected"]}
+CLOSE_REASON = {STATUS["merged"]: "completed", STATUS["rejected"]: "not planned"}
+
+DRY = False
+changed = 0
+
+
+def die(msg):
+    print(f"github: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def say(msg):
+    print(msg, flush=True)
+
+
+def did(msg):
+    global changed
+    changed += 1
+    say(("would " if DRY else "") + msg)
+
+
+def run(cmd, stdin=None, check=True):
+    res = subprocess.run([str(c) for c in cmd], cwd=REPO, capture_output=True,
+                         text=True, input=stdin)
+    if check and res.returncode != 0:
+        die(f"`{' '.join(str(c) for c in cmd)}` failed: {(res.stderr or res.stdout).strip()}")
+    return res
+
+
+def gh(*args, check=True):
+    return run(["gh", *args], check=check)
+
+
+def issues(*args, stdin=None):
+    """factory/bin/issues stays the only writer of the queue file."""
+    res = run([ISSUES, *args], stdin=stdin, check=False)
+    if res.returncode != 0:
+        die(f"`issues {' '.join(str(a) for a in args)}` failed: {(res.stderr or res.stdout).strip()}")
+    return res.stdout
+
+
+# ---- Configuration ---------------------------------------------------------
+
+
+def enabled():
+    return bool(GH.get("enabled"))
+
+
+def label():
+    name = (GH.get("label") or "").strip()
+    if not name:
+        die("github_issues.label is empty: without a label there is no trust boundary "
+            "on who can queue work. Set one in factory/config.json.")
+    return name
+
+
+def slug():
+    """owner/repo to read issues from: the configured one, or this checkout's origin."""
+    configured = (GH.get("repo") or "").strip()
+    if configured:
+        return configured
+    res = gh("repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner", check=False)
+    name = res.stdout.strip()
+    if not name:
+        die("no github_issues.repo in factory/config.json and `gh repo view` found none here")
+    return name
+
+
+# ---- The local queue -------------------------------------------------------
+
+
+def local_issues():
+    """Every issue in issues.md, in full, keyed by the GitHub number it came from.
+
+    Returns (by_github_number, all_issues). An issue with no `github:` field was
+    written by hand; it has no counterpart to sync.
+    """
+    all_issues = []
+    for line in issues("list").splitlines():
+        if not line.strip():
+            continue
+        number = line.split("\t", 1)[0]
+        all_issues.append(json.loads(issues("view", number)))
+    mapped = {}
+    for issue in all_issues:
+        gh_number = issue.get("github")
+        if gh_number and str(gh_number).strip().isdigit():
+            mapped[int(str(gh_number).strip())] = issue
+    return mapped, all_issues
+
+
+def as_issue_body(text):
+    """GitHub text made safe to nest in issues.md: no line can start an issue,
+    end a block or open the comments section. bin/issues enforces this on
+    everything it writes; doing it here too keeps the empty body out."""
+    out = []
+    for line in (text or "").replace("\r\n", "\n").splitlines():
+        if line.strip() == "---":
+            line = "***"
+        line = re.sub(r"^#{1,3} ", "#### ", line)
+        out.append(line)
+    return "\n".join(out).strip() or "(no description)"
+
+
+def has_job(number):
+    """True once the factory has opened a job for this local issue."""
+    for path in (FACTORY / "jobs").glob("*/job.json"):
+        try:
+            if json.loads(path.read_text()).get("issue") == int(number):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+# ---- GitHub → issues.md ----------------------------------------------------
+
+
+FIELDS = "number,title,body,author,createdAt,state,url,comments"
+
+
+def fetch(states):
+    """Every labelled issue in the configured states, newest id last."""
+    rows = []
+    for state in states:
+        res = gh("issue", "list", "--repo", slug(), "--label", label(), "--state", state,
+                 "--limit", str(GH.get("max_import", 20)), "--json", FIELDS)
+        rows += json.loads(res.stdout or "[]")
+    return sorted(rows, key=lambda r: r["number"])
+
+
+def author_of(obj):
+    return ((obj.get("author") or {}).get("login") or "unknown").strip()
+
+
+def import_issue(row):
+    """A labelled GitHub issue the queue has never seen → a new `queued` issue."""
+    title = f"{row['title']}".strip() or f"GitHub issue #{row['number']}"
+    body = (f"Imported from {row['url']}, opened by @{author_of(row)}.\n\n"
+            f"{as_issue_body(row.get('body'))}")
+    if DRY:
+        did(f"import GitHub #{row['number']} \"{title}\"")
+        return None
+    local_id = int(issues("add", author_of(row), title, "--github", str(row["number"]),
+                          stdin=body).strip())
+    did(f"imported GitHub #{row['number']} as issue #{local_id}: {title}")
+    return local_id
+
+
+def import_comments(row, issue):
+    """The author's replies on GitHub, appended to the local issue.
+
+    Only the issue author's comments are copied: `issues render` shows the agents
+    the author's and the factory's comments and nothing else, so copying a third
+    party's would be noise the agents never read. Comments the factory itself
+    pushed out carry a marker and are never read back in.
+    """
+    seen = {(c["author"], c["created"]) for c in issue.get("comments", [])}
+    for c in row.get("comments") or []:
+        who, created = author_of(c), (c.get("createdAt") or "").strip()
+        if who != issue["author"] or not created:
+            continue
+        if "<!-- factory-comment:" in (c.get("body") or ""):
+            continue
+        if (who, created) in seen:
+            continue
+        if DRY:
+            did(f"copy a comment by @{who} from GitHub #{row['number']} to issue #{issue['id']}")
+            continue
+        # The GitHub timestamp comes across with the comment: it is what makes
+        # the next pull able to tell this comment is already here.
+        issues("comment", str(issue["id"]), who, created, stdin=as_issue_body(c.get("body")))
+        did(f"copied a comment by @{who} from GitHub #{row['number']} to issue #{issue['id']}")
+
+
+def closed_upstream(row, issue):
+    """The author closed the request on GitHub while the queue still has it open."""
+    status = issue["status"]
+    if status in TERMINAL:
+        return
+    policy = GH.get("on_close", "warn")
+    if policy == "reject" and not has_job(issue["id"]):
+        if DRY:
+            did(f"reject issue #{issue['id']}: GitHub #{row['number']} was closed")
+            return
+        issues("comment", str(issue["id"]),
+               stdin=f"### Factory: the request was closed on GitHub\n\n"
+                     f"{row['url']} is closed and no job had started, so this is dropped. "
+                     f"Reopen the GitHub issue to queue it again.")
+        issues("set", str(issue["id"]), STATUS["rejected"])
+        did(f"rejected issue #{issue['id']}: GitHub #{row['number']} was closed")
+    else:
+        say(f"note: GitHub #{row['number']} is closed but issue #{issue['id']} is {status}"
+            + (" (a job is already running)" if has_job(issue["id"]) else ""))
+
+
+def pull():
+    # Closed issues are fetched too, not to import them but to notice when the
+    # author closes a request the queue is still holding open.
+    rows = fetch(["open", "closed"])
+    mapped, _ = local_issues()
+    for row in rows:
+        issue = mapped.get(row["number"])
+        if issue is None:
+            if row.get("state", "OPEN").upper() != "OPEN" and not GH.get("import_closed"):
+                continue
+            local_id = import_issue(row)
+            if local_id is None:
+                continue
+            issue = json.loads(issues("view", str(local_id)))
+        import_comments(row, issue)
+        if row.get("state", "OPEN").upper() != "OPEN":
+            closed_upstream(row, issue)
+
+
+# ---- issues.md → GitHub ----------------------------------------------------
+
+
+def ensure_label(name):
+    gh("label", "create", name, "--repo", slug(), "--color", "5B21B6",
+       "--description", "set by the factory", check=False)
+
+
+def push_status(row, issue):
+    """One `factory:<status>` label on the GitHub issue, matching issues.md."""
+    want = LABEL_PREFIX + issue["status"]
+    have = {l["name"] for l in (row.get("labels") or []) if l["name"].startswith(LABEL_PREFIX)}
+    if have == {want}:
+        return
+    if DRY:
+        did(f"label GitHub #{row['number']} {want}")
+        return
+    ensure_label(want)
+    args = ["issue", "edit", str(row["number"]), "--repo", slug(), "--add-label", want]
+    for old in have - {want}:
+        args += ["--remove-label", old]
+    gh(*args, check=False)
+    did(f"labelled GitHub #{row['number']} {want}")
+
+
+def push_comments(row, issue):
+    """The factory's own comments, posted once each, marked so pull skips them."""
+    posted = "\n".join(c.get("body") or "" for c in (row.get("comments") or []))
+    for c in issue.get("comments", []):
+        if c["author"] != "factory":
+            continue
+        marker = MARKER.format(id=issue["id"], created=c["created"])
+        if marker in posted:
+            continue
+        if DRY:
+            did(f"post the factory's {c['created']} comment to GitHub #{row['number']}")
+            continue
+        gh("issue", "comment", str(row["number"]), "--repo", slug(),
+           "--body", f"{c['body']}\n\n{marker}", check=False)
+        did(f"posted the factory's {c['created']} comment to GitHub #{row['number']}")
+
+
+def push_close(row, issue):
+    status = issue["status"]
+    if status not in TERMINAL or not GH.get("close_on_done", True):
+        return
+    if row.get("state", "OPEN").upper() != "OPEN":
+        return
+    if DRY:
+        did(f"close GitHub #{row['number']} as {CLOSE_REASON[status]}")
+        return
+    gh("issue", "close", str(row["number"]), "--repo", slug(),
+       "--reason", CLOSE_REASON[status], check=False)
+    did(f"closed GitHub #{row['number']} as {CLOSE_REASON[status]}")
+
+
+def push():
+    if not GH.get("mirror", True):
+        return
+    rows = {r["number"]: r for r in fetch(["open", "closed"])}
+    mapped, _ = local_issues()
+    for number, issue in sorted(mapped.items()):
+        row = rows.get(number)
+        if row is None:
+            say(f"note: issue #{issue['id']} points at GitHub #{number}, which is not "
+                f"labelled {label()!r} on {slug()} any more")
+            continue
+        push_status(row, issue)
+        push_comments(row, issue)
+        push_close(row, issue)
+
+
+# ---- check -----------------------------------------------------------------
+
+
+def check():
+    print(f"enabled: {enabled()}")
+    if not enabled():
+        print("github_issues.enabled is false in factory/config.json — "
+              "the queue is factory/issues.md only")
+        return 0
+    problems = []
+    if subprocess.run(["which", "gh"], capture_output=True).returncode != 0:
+        problems.append("gh is not installed")
+    elif gh("auth", "status", check=False).returncode != 0:
+        problems.append("gh is not logged in (`gh auth login`)")
+    print(f"label:   {label()}")
+    if not problems:
+        print(f"repo:    {slug()}")
+        res = gh("issue", "list", "--repo", slug(), "--label", label(), "--state", "open",
+                 "--limit", "1", "--json", "number", check=False)
+        if res.returncode != 0:
+            problems.append(f"cannot list issues: {(res.stderr or res.stdout).strip()}")
+    mapped, _ = local_issues()
+    print(f"mapped:  {len(mapped)} local issue(s) came from GitHub")
+    for p in problems:
+        print(f"github: {p}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+def main(argv):
+    global DRY
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return 0
+    cmd = argv[0]
+    DRY = "--dry-run" in argv[1:]
+    rest = [a for a in argv[1:] if a != "--dry-run"]
+    if rest:
+        die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+    if cmd == "check":
+        return check()
+    if cmd not in {"pull", "push", "sync"}:
+        die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+    if not enabled():
+        return 0                      # a file-only factory: nothing to do, quietly
+    if cmd in {"pull", "sync"}:
+        pull()
+    if cmd in {"push", "sync"}:
+        push()
+    if not changed:
+        say("github: nothing to sync")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

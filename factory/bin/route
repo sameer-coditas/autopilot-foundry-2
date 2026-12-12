@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Map intake's risk and surfaces to the job's agent set.
 
-Usage: route <job-id>
+Usage: route <job-id> [--profile <name>]
 
 Reads `risk` and `surfaces` from intake.md (through job.json), looks them up in
 models.json's `routing` and `surface_reviewers` tables, and records the model for
 each reviewer lens in job.json with `job agents`. Prints the agent set.
 
 The models live in models.json, never in the agent prompts, so changing who
-reviews what is a config edit.
+reviews what is a config edit. With --profile, a profile's own routing and
+surface_reviewers win, so the reviewers it records run on that profile's provider.
 """
 
 import json
@@ -25,9 +26,30 @@ def die(msg):
     sys.exit(1)
 
 
+def with_profile(name):
+    """models.json's routing tables, with a named profile's overrides merged over them."""
+    if not name:
+        return CONFIG
+    prof = CONFIG.get("profiles", {}).get(name)
+    if not isinstance(prof, dict):
+        die(f"no profile {name!r} in models.json")
+    cfg = json.loads(json.dumps(CONFIG))
+    for key in ("routing", "surface_reviewers"):
+        for slot, value in prof.get(key, {}).items():
+            cfg[key].setdefault(slot, {}).update(value)
+    return cfg
+
+
 def main(argv):
+    global CONFIG
+    if "--profile" in argv:
+        i = argv.index("--profile")
+        if i + 1 >= len(argv):
+            die("usage: route <job-id> [--profile <name>]")
+        CONFIG = with_profile(argv[i + 1])
+        del argv[i:i + 2]
     if len(argv) != 1:
-        die("usage: route <job-id>")
+        die("usage: route <job-id> [--profile <name>]")
     job_id = argv[0]
     job_bin = str(FACTORY / "bin" / "job")
     res = subprocess.run([job_bin, "sync", job_id], capture_output=True, text=True)

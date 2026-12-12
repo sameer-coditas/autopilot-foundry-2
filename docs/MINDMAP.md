@@ -25,6 +25,10 @@ mindmap
       bin/issues
         list, view, render
         set, comment, replied
+      bin/github
+        labelled GitHub issues in
+        status, comments, close back out
+        label is the same trust boundary
     Agents
       intake
         ACCEPT or NEEDS-INFO or REJECT
