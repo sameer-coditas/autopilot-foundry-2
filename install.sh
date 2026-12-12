@@ -95,6 +95,13 @@ if [ -f package.json ]; then
        Sign in at npm.therixai.com and add its two lines, or pnpm install fails."; fi
   fi
 fi
+# The ux and ui reviewers look at rendered pages with it. Missing is survivable
+# — they fall back to reading the code — but on a UI-heavy repo it is worth having.
+if [ -f package.json ] && ! command -v agent-browser >/dev/null 2>&1; then
+  say "note agent-browser is not installed, so the ux and ui reviewers will read the"
+  say "      code instead of looking at pages. Install it with: npm i -g agent-browser"
+fi
+
 for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
   [ -f "$f" ] || continue
   if docker info >/dev/null 2>&1; then say "ok   docker is running ($f)"

@@ -97,8 +97,11 @@ command you ran and its result, or what the page showed.
 
 - Never run a command that rewrites files across the repo, such as a lint
   `--fix` over everything.
-- For criteria you can see on a page, start the dev server from AGENTS.md in the
-  worktree on your port, then look at the page with the `agent-browser` CLI (run
+- For criteria you can see on a page, first check `command -v agent-browser`.
+  If it is missing, verify those criteria from the code and the tests instead
+  and say so in build.md; don't try to install it. Otherwise start the dev
+  server from AGENTS.md in the worktree on your port, then look at the page
+  with the `agent-browser` CLI (run
   `agent-browser skills get core` first to learn it). Pass
   `--session <job-id>-builder` on every `agent-browser` call, so other jobs
   never drive your browser. Close it with

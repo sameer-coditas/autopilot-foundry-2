@@ -34,6 +34,12 @@ is in the main checkout; your one file goes there.
 If the change shows up on a page, use it like a visitor would. Start the dev
 server from AGENTS.md in the worktree, in the background, on your port.
 
+**Check it is there first:** `command -v agent-browser`. If it prints nothing,
+the tool is not installed on this machine. Don't try to install it and don't
+spend steps working around it: review from the code alone, say so in one line
+under Notes, and judge only what the diff shows. A review that lands without a
+screenshot is worth far more than steps burned on a missing command.
+
 Then use the `agent-browser` CLI (run `agent-browser skills get core` first).
 Pass `--session <job-id>-ux` on every `agent-browser` call, so other jobs'
 reviewers never drive your browser. Don't sign in or submit forms: the dev

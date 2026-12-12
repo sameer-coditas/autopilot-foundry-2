@@ -649,6 +649,18 @@ def _():
         "the workflow has no private-registry token, so a Sunset repo fails at install"
 
 
+@check("an agent that wants a browser copes when there is not one")
+def _():
+    # agent-browser is not installed everywhere. An agent told to use it with no
+    # fallback spends its steps failing a command instead of reviewing.
+    for name in ("builder", "reviewer-ui", "reviewer-ux"):
+        body = read(AGENTS / f"{name}.md")
+        if "agent-browser" not in body:
+            continue
+        assert "command -v agent-browser" in body, \
+            f"{name}.md uses agent-browser without checking it exists"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:
