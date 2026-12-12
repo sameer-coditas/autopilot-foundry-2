@@ -345,6 +345,17 @@ def _():
         "the builder was never told to read the reconciled findings"
 
 
+@check("bin/agent runs opencode in the main checkout without --dir, which opencode 2.x rejects")
+def _():
+    src = read(BIN / "agent")
+    call = src[src.index('cmd = ["opencode", "run"'):]
+    call = call[:call.index("start = time.monotonic()")]
+    assert '"--dir"' not in call, \
+        "bin/agent passes --dir to `opencode run`; opencode 2.x fails with Unrecognized flag: --dir"
+    assert 'env["PWD"] = str(REPO)' in src and "cwd=REPO" in src, \
+        "bin/agent must set both cwd and $PWD to the main checkout; opencode 2.x reads $PWD"
+
+
 @check("the api key is read from .env without overriding the shell, and never written to disk")
 def _():
     src = read(BIN / "agent")
@@ -371,6 +382,24 @@ def _():
     secret = re.search(rf"^{key_env}=(.+)$", example, re.M)
     assert not secret or len(secret.group(1).strip()) < 20, \
         ".env.example looks like it contains a real key"
+
+
+@check("a profile switches the provider too, and fallbacks run where they are served")
+def _():
+    src = read(BIN / "agent")
+    assert 'cfg["provider"] = prof["provider"]' in src, \
+        "bin/agent merges a profile's models but keeps the default provider"
+    assert "def fallback_provider" in src and "fallback_provider(cfg)" in src, \
+        "bin/agent runs a fallback on the primary's provider even when one is configured"
+    assert "*PROFILE" in read(BIN / "run").split("def do_intake", 1)[1].split("\ndef ", 1)[0], \
+        "bin/run routes reviewers without the profile, so they run on the wrong provider"
+    hosted = MODELS["provider"].get("fallback_provider")
+    if hosted:
+        rf = {k: v for k, v in MODELS.get("reviewer_fallbacks", {}).items() if not k.startswith("_")}
+        lenses = set(MODELS["reviewer_steps"])
+        assert lenses <= set(rf), f"no reviewer fallback for {sorted(lenses - set(rf))}"
+        for model in [*rf.values(), *(s.get("fallback") for s in MODELS["agents"].values())]:
+            assert model is None or model in MODELS["prices_usd_per_mtok"], f"no price for fallback {model}"
 
 
 @check("the step cap in models.json reaches the generated opencode agent file")
@@ -595,8 +624,12 @@ def _():
     assert "pull_request" in text, "the workflow does not run on pull requests"
     # A PR's branch tip can be green while the merge result is not: the semantic
     # conflict only exists in the merge.
-    assert "merge_commit_sha" in text, \
+    # On pull_request, github.sha is the merge commit made for this run; the
+    # event's merge_commit_sha can still be the previous push's.
+    assert "pull_request.head.sha" not in text and "head_ref" not in text, \
         "the workflow checks the branch tip, not the commit the merge would create"
+    assert "merge_commit_sha ||" not in text, \
+        "the workflow can check out the previous push's merge commit instead of this one"
     if is_source_repo():
         sh = read(REPO / "install.sh")
         assert ".github/workflows/factory-checks.yml" in sh, "install.sh does not ship the workflow"
@@ -703,6 +736,94 @@ def _():
             continue
         assert "command -v agent-browser" in body, \
             f"{name}.md uses agent-browser without checking it exists"
+
+
+# ---- The Factory Floor big screen: reports that can never hurt the run
+
+
+def floor_call(kind, *args, token="selftest-floor-token", url=None, server=None):
+    """Run bin/floor against a local stub. Returns (proc, [(headers, body)])."""
+    import http.server
+    import os
+    import threading
+
+    got = []
+    code = server or 202
+
+    class Stub(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            got.append((dict(self.headers), json.loads(body)))
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(b'{"error":"nope"}' if code >= 400 else b"{}")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    env = dict(os.environ, FACTORY_FLOOR_TOKEN=token, NO_PROXY="127.0.0.1,localhost",
+               no_proxy="127.0.0.1,localhost",
+               FACTORY_FLOOR_URL=url or f"http://127.0.0.1:{srv.server_address[1]}/v1/events")
+    try:
+        proc = subprocess.run([str(BIN / "floor"), kind, *args], cwd=REPO, env=env,
+                              capture_output=True, text=True, timeout=30)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    return proc, got
+
+
+@check("bin/floor sends a heartbeat the big screen can read, with the bearer token")
+def _():
+    proc, got = floor_call("heartbeat", "--stage", "build", "--now", "Writing the API route")
+    assert proc.returncode == 0, f"floor heartbeat exited {proc.returncode}: {proc.stderr}"
+    assert len(got) == 1, f"expected one POST, got {len(got)}"
+    headers, body = got[0]
+    assert headers.get("Authorization") == "Bearer selftest-floor-token", "no bearer token sent"
+    for key in ("type", "stage", "status", "now", "tests", "human_interventions", "usage"):
+        assert key in body, f"the heartbeat has no {key!r}"
+    assert body["type"] == "heartbeat" and body["stage"] == "build"
+    assert body["status"] in ("working", "blocked", "waiting_on_human", "done"), body["status"]
+    assert set(body["tests"]) == {"passed", "failed"}, body["tests"]
+    assert isinstance(body["usage"]["by_model"], list)
+    for row in body["usage"]["by_model"]:
+        assert set(row) == {"model", "input_tokens", "output_tokens"}, row
+    assert "selftest-floor-token" not in proc.stdout + proc.stderr, "floor printed its token"
+    proc, got = floor_call("stages", "intake", "spec", "build")
+    assert got and got[0][1] == {"type": "stages", "stages": ["intake", "spec", "build"]}, got
+    proc, got = floor_call("done")
+    assert got and got[0][1]["type"] == "done" and got[0][1]["status"] == "done", got
+
+
+@check("a big screen that is down, refusing or unset never fails the factory")
+def _():
+    proc, got = floor_call("heartbeat", server=500)
+    assert proc.returncode == 0 and got, f"a 500 made floor exit {proc.returncode}"
+    assert "selftest-floor-token" not in proc.stdout + proc.stderr, "floor printed its token"
+    proc, _ = floor_call("heartbeat", url="http://127.0.0.1:9/v1/events")
+    assert proc.returncode == 0, f"an unreachable screen made floor exit {proc.returncode}"
+    proc, got = floor_call("heartbeat", token="")
+    assert proc.returncode == 0 and not got, "floor sent a report without a token"
+    proc, _ = floor_call("heartbeat", "--status", "sleeping")
+    assert proc.returncode == 0, "a bad status made floor exit non-zero"
+    src = read(BIN / "floor")
+    assert 'STATUSES = ("working", "blocked", "waiting_on_human", "done")' in src, \
+        "floor's statuses are no longer the four the big screen knows"
+
+
+@check("bin/run reports from a background thread and sends done only when nothing is left")
+def _():
+    run = read(BIN / "run")
+    assert "daemon=True" in run and 'name="floor-heartbeat"' in run, \
+        "the heartbeat is not a background thread, so a slow screen could hold up jobs"
+    assert "timeout=timeout" in run[run.index("def floor("):], "bin/run calls floor with no timeout"
+    finish = run[run.index("def floor_finish"):]
+    finish = finish[:finish.index("\ndef ")] if "\ndef " in finish else finish
+    assert 'floor("done")' in finish and "not left and not STUCK" in finish, \
+        "done is the finish time, so it may only go once the queue is drained"
+    assert run.count('floor("done")') == 1, "bin/run sends done from more than one place"
 
 
 def main(verbose):

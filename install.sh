@@ -39,7 +39,7 @@ FILES=(
   factory/agents/reviewer-ui.md factory/agents/reconciler.md factory/agents/approver.md
   factory/bin/agent factory/bin/detect factory/bin/gate factory/bin/issues
   factory/bin/github factory/bin/job factory/bin/route factory/bin/run
-  factory/bin/selftest
+  factory/bin/selftest factory/bin/floor
   factory/config.json factory/models.json factory/checks.sh
   factory/dashboard.html factory/issues.md
   .opencode/command/factory.md .opencode/command/factory-plan.md

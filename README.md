@@ -115,8 +115,10 @@ EOF
 
 `python3` 3.10+, [`opencode`](https://opencode.ai) 1.19.6+, and an
 authenticated [`gh`](https://cli.github.com/) that can push — **including
-`gh auth setup-git`**, so `git push` works and not just `gh`. No API key and no
-credits: the default models are opencode's own free tier.
+`gh auth setup-git`**, so `git push` works and not just `gh`. The default model
+is the buildathon's hosted `qwen3-coder-next`, which needs the team token in
+`.env` (below). Without one, `--profile free` runs on opencode's own free tier:
+no API key and no credits.
 
 ## The API key
 
@@ -124,20 +126,38 @@ credits: the default models are opencode's own free tier.
 
 ```bash
 cp .env.example .env
-# OPENROUTER_API_KEY=sk-or-v1-...
+# BUILDATHON_API_KEY=llm_...        the team token, for the default provider
+# OPENROUTER_API_KEY=sk-or-v1-...   only for --profile openrouter
+# FACTORY_FLOOR_TOKEN=...           the big screen's token (see Factory Floor below)
+```
+
+**The buildathon model is the default for every role.** It is `qwen3-coder-next`
+behind the organizers' OpenAI-compatible endpoint, set in `provider` in
+`factory/models.json`. When a call fails there, the factory retries a 502/503
+(a GPU restarting) and then runs the role's `fallback`, one of opencode's free
+models, so a run keeps going while the endpoint is down or after it closes. The
+endpoint is shared and slow (about 12–15 tokens a second), so `config.json`
+runs one job at a time, runs reviewers one after another
+(`reviewers_in_parallel: false`) and gives each stage a longer deadline.
+
+Switch the whole model set with one flag:
+
+```bash
+factory/bin/run --profile free         # opencode's free tier only, no key
+factory/bin/run --profile openrouter   # OpenRouter, needs OPENROUTER_API_KEY
 ```
 
 Anything already exported wins over the file, so you can override a single call
 without editing anything:
 
 ```bash
-OPENROUTER_API_KEY=sk-or-other-key factory/bin/agent intake 001-add-csv-export
+BUILDATHON_API_KEY=llm_other-token factory/bin/agent intake 001-add-csv-export
 ```
 
 Two things worth knowing:
 
 - **The key is never written to disk.** `bin/agent` regenerates an opencode
-  config on every call, and writes opencode's `{env:OPENROUTER_API_KEY}`
+  config on every call, and writes opencode's `{env:BUILDATHON_API_KEY}`
   placeholder into it, passing the real value only in the subprocess
   environment. `.env` and `.factory-runtime/` are both gitignored.
 - **The variable name is config, not code.** It comes from
@@ -148,9 +168,10 @@ Two things worth knowing:
 If the key is missing, the run stops before spending anything:
 
 ```
-agent: OPENROUTER_API_KEY is not set. Put it in /your/repo/.env as
-  OPENROUTER_API_KEY=sk-or-v1-...
-or export it in your shell.
+agent: BUILDATHON_API_KEY is not set. Put it in /your/repo/.env as
+  BUILDATHON_API_KEY=<your key>
+or export it in your shell (see .env.example), or switch profile
+with --profile free.
 ```
 
 ## The queue
@@ -275,7 +296,7 @@ Prices and ids were verified against the live OpenRouter catalogue on
 2026-12-11.
 
 ```bash
-factory/bin/agent --models                 # the current assignment
+factory/bin/agent --models                 # the current assignment (buildathon)
 factory/bin/agent --models --profile free  # the free-tier set
 ```
 
@@ -318,6 +339,31 @@ Cost is the API-equivalent price from `prices_usd_per_mtok` in `models.json`,
 summed from each agent call's own usage record — not scraped from another
 tool's logs.
 
+## Factory Floor big screen
+
+`factory/bin/run` reports to the buildathon's Factory Floor screen while it
+runs: its stages when it starts, a heartbeat every 60 seconds, and `done` once
+the queue is drained (the first `done` is the finish time, so it is never sent
+while anything is still queued, held, stuck or waiting on a person). Put the
+team's floor token in `.env`; without it nothing is sent:
+
+```bash
+# FACTORY_FLOOR_TOKEN=...   the floor token, not the model token
+```
+
+The heartbeat reports the stage and what the factory last said, a status
+(`working`, `blocked`, `waiting_on_human`), the tests from each job's latest
+gate, human interventions (feedback on an escalated job, or a rejection) and
+running token totals per model from the jobs' `usage.jsonl`. It runs on a
+background thread with a short timeout; a report that fails is logged once and
+ignored. To see a message without sending it:
+
+```bash
+factory/bin/floor heartbeat --print
+```
+
+The endpoint and the interval are `floor` in `config.json`.
+
 ## What's in here
 
 ```
@@ -340,10 +386,11 @@ factory/
   bin/gate                        runs checks.sh in a worktree → round-N/checks.md
   bin/route                       risk + surfaces → the job's reviewers and models
   bin/selftest                    contract tests across prompts, scripts and config
+  bin/floor                       reports status to the Factory Floor big screen
   dashboard.html                  the board and the analytics
   skills/                         the house skills: potato, sunset-ui
 .opencode/command/                /factory, /factory-plan, /factory-status
-.env.example                      only needed for the openrouter profile
+.env.example                      the buildathon token (default) and the openrouter key
 install.sh                        the installer the one-liner runs
 INSTALL.md                        instructions for an installing agent
 docs/RUNBOOK.md                   presenting it live: narration and failure modes
