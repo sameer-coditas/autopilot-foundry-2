@@ -313,7 +313,7 @@ QA passes (it re-checks the original issue's criteria too), both issues move to
 `done`. A false failure can be overruled with
 `factory/bin/job pass <n> <<< "why"`.
 
-One session orchestrates every job, `concurrency` at a time (**3** by default).
+One session orchestrates every job, `concurrency` at a time (**2** by default).
 Each job gets its own git worktree and branch. All state lives in
 `factory/jobs/`, so if the session dies, `/factory run` picks every job back up.
 
