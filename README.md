@@ -322,6 +322,41 @@ factory/bin/floor heartbeat --print
 
 The endpoint and the interval are `floor` in `config.json`.
 
+## The trail: factory-logs/
+
+Every job leaves its trail in the repo it works on. When `job merge` lands a
+job (or when a job escalates with a PR, in case a person merges it by hand), it
+commits `factory-logs/<job-id>/` to the job's branch, so it reaches the base
+branch with the job's own merge:
+
+```
+factory-logs/004-dark-mode/
+  README.md            every agent call: role, model, round, tokens, steps, time, result
+  usage.jsonl          the same calls as data
+  calls/NNN-<role>.prompt.md   the prompt each call got
+  calls/NNN-<role>.reply.md    its model and last reply
+  outputs/             what the agents wrote: intake, spec, build, reviews,
+                       findings, gate results, decision, feedback
+```
+
+Only the work on the problem is logged. Installing the factory, preflight,
+selftest and the planner's bootstrap run have no job, so they leave nothing
+here. Raw command logs (`*.log`) stay in `factory/jobs/`.
+
+No key reaches it. `factory/bin/trail` scrubs every file on the way in: the
+values in `.env`, any secret-named variable in the environment, and anything
+shaped like a token (Bearer and Authorization headers, `sk-`, `ghp_`, `gho_`,
+`github_pat_`, `llm_`, `ft_`, JWTs, private keys, `SOMETHING_KEY=value`). This
+machine's paths become `<repo>` and `~`. Then `trail check` reads the result
+again, and if it still finds anything the folder is deleted and nothing is
+committed. A failed trail never holds up a merge. `logs` in `config.json` turns
+it off or changes the folder and the per-file size cap.
+
+```bash
+factory/bin/trail write <job-id> --out /tmp/look   # render one job's trail to look at
+factory/bin/trail check factory-logs/              # the same check job merge runs
+```
+
 ## What's in here
 
 ```
@@ -344,6 +379,7 @@ factory/
   bin/route                       risk + surfaces → the job's reviewers and models
   bin/selftest                    contract tests across prompts, scripts and config
   bin/floor                       reports status to the Factory Floor big screen
+  bin/trail                       each job's scrubbed logs and prompts → factory-logs/
   dashboard.html                  the board and the analytics
   skills/                         the house skills: potato, sunset-ui
 .opencode/command/                /factory, /factory-plan, /factory-status

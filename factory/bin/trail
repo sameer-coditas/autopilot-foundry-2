@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""The factory's trail: each job's agent logs and prompts, in factory-logs/.
+
+Usage:
+  trail write <job-id> [--out <dir>]   render factory-logs/<job-id>/ (in the job's
+                                       worktree, or under <dir>); prints the folder
+  trail check <path>...                scan files for keys and secrets; exit 1 on a hit,
+                                       naming the file, line and kind, never the value
+  trail scrub                          stdin to stdout with secrets redacted
+
+Only the work on the problem is logged: the agent calls a job makes, from
+intake to the approver, and the files those agents wrote. Installing the
+factory, its preflight, selftest and the planner's bootstrap run have no job,
+so they never reach factory-logs/.
+
+Nothing is copied raw. Every file goes through `scrub`, which removes the values
+in .env, any secret-named variable in the environment, the configured key
+variables, and anything shaped like a token (Bearer headers, sk-, ghp_, gho_,
+github_pat_, llm_, ft_, xox*-, AKIA, JWTs, private key blocks, KEY=value). This
+machine's paths become <repo> and ~. `job merge` then runs `check` over the
+result and commits nothing if it still finds one.
+"""
+
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+JOBS = FACTORY / "jobs"
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+MODELS = json.loads((FACTORY / "models.json").read_text())
+LOGS = {"dir": "factory-logs", "max_file_kb": 64, **CONFIG.get("logs", {})}
+
+REDACTED = "[REDACTED]"
+SECRET_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)", re.I)
+# Shapes a secret takes whatever variable it came from. Order matters: whole
+# blocks and headers first, so the narrower patterns don't leave half a value.
+PATTERNS = [
+    ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)),
+    ("authorization header", re.compile(r"(?i)(\bauthorization\b[\"']?\s*[:=]\s*[\"']?)(?:(?:bearer|token|basic)\s+)?[^\s\"',}]{8,}")),
+    ("bearer token", re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}")),
+    ("github token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})")),
+    ("api key", re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}")),
+    ("event token", re.compile(r"\b(?:llm|ft)_[A-Za-z0-9_-]{12,}")),
+    ("slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("aws key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("url credentials", re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s/@]+(?=@)")),
+    # FOO_TOKEN=abc123 / "api_key": "abc123": see looks_secret for which values count.
+    ("secret assignment", re.compile(
+        r"(?i)(\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Z0-9_]*[\"']?\s*[=:]\s*[\"']?)"
+        r"([A-Za-z0-9_\-./+=]{8,})")),
+]
+
+
+def die(msg, code=2):
+    print(f"trail: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def dotenv_values(path=REPO / ".env"):
+    """Every value in .env worth hiding. Short or plain-word values (PORT=5432,
+    NODE_ENV=development) would only blank out ordinary text."""
+    out = set()
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.removeprefix("export ").partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if len(value) >= 8 and not re.fullmatch(r"[a-z]+|\d+|true|false", value):
+            out.add(value)
+    return out
+
+
+def known_secrets():
+    """Literal values to remove wherever they appear."""
+    names = {MODELS.get("provider", {}).get("api_key_env"),
+             CONFIG.get("floor", {}).get("token_env"),
+             "BUILDATHON_API_KEY", "FACTORY_FLOOR_TOKEN", "OPENROUTER_API_KEY",
+             "GH_TOKEN", "GITHUB_TOKEN"}
+    for prof in MODELS.get("profiles", {}).values():
+        if isinstance(prof, dict) and isinstance(prof.get("provider"), dict):
+            names.add(prof["provider"].get("api_key_env"))
+    values = dotenv_values()
+    for name, value in os.environ.items():
+        if (name in names or SECRET_NAME.search(name)) and len(value) >= 8:
+            values.add(value)
+    # Longest first, so a value that contains another is removed whole.
+    return sorted(values, key=len, reverse=True)
+
+
+def looks_secret(value):
+    """For `secret assignment`: a value with a digit in it, or a long one, and not
+    another variable's name (api_key_env: BUILDATHON_API_KEY) or a code reference
+    (token = process.env.X, key: useState)."""
+    if re.fullmatch(r"[A-Z][A-Z0-9_]*", value):
+        return False
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", value) and not re.search(r"\d", value):
+        return len(value) >= 32
+    return bool(re.search(r"\d", value)) or len(value) >= 20
+
+
+def matches(text):
+    """(start, end, prefix length, kind) for each secret in text, in pattern order."""
+    for kind, pattern in PATTERNS:
+        for m in pattern.finditer(text):
+            if kind == "secret assignment":
+                if not looks_secret(m.group(2)):
+                    continue
+            keep = len(m.group(1)) if pattern.groups else 0
+            if m.group(0)[keep:].startswith(REDACTED):
+                continue
+            yield m.start(), m.end(), keep, kind
+
+
+def scrub(text, secrets=None):
+    secrets = known_secrets() if secrets is None else secrets
+    for value in secrets:
+        text = text.replace(value, REDACTED)
+    for kind, pattern in PATTERNS:
+        def sub(m, kind=kind, grouped=bool(pattern.groups)):
+            if kind == "secret assignment" and not looks_secret(m.group(2)):
+                return m.group(0)
+            return (m.group(1) if grouped else "") + REDACTED
+        text = pattern.sub(sub, text)
+    # This machine's layout is nobody's business: keep paths readable but local.
+    text = text.replace(str(REPO), "<repo>").replace(str(Path.home()), "~")
+    return text
+
+
+def findings(text, secrets):
+    """(line, kind) for anything scrub would still remove. Never the value."""
+    hits = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if any(value in line for value in secrets):
+            hits.append((n, "value from .env or the environment"))
+            continue
+        for _, _, _, kind in matches(line):
+            hits.append((n, kind))
+            break
+    return hits
+
+
+def cmd_check(paths):
+    secrets = known_secrets()
+    bad = 0
+    for root in paths:
+        root = Path(root)
+        files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
+        for path in files:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for n, kind in findings(text, secrets):
+                print(f"{path}:{n}: possible {kind}")
+                bad += 1
+    if bad:
+        print(f"trail: {bad} possible secret(s); nothing here may be committed", file=sys.stderr)
+        sys.exit(1)
+    print("trail: no secrets found")
+
+
+def capped(text):
+    limit = int(LOGS["max_file_kb"]) * 1024
+    if len(text.encode()) <= limit:
+        return text
+    cut = text.encode()[:limit].decode(errors="ignore")
+    return cut + f"\n\n[... cut at {LOGS['max_file_kb']} KB; the full file stays in the job folder]\n"
+
+
+# The files agents write for a job: their outputs are as much of the trail as
+# the prompts. Raw command logs (*.log) stay out: they are long and are where a
+# stray environment dump would land.
+OUTPUTS = ["issue.md", "intake*.md", "spec.md", "build.md", "decision.md",
+           "feedback-*.md", "rejection.md", "round-*/review-*.md",
+           "round-*/findings.md", "round-*/checks.md", "round-*/merge-checks.md"]
+
+
+def summary(job, rows):
+    lines = [f"# {job['id']}: {job.get('title', '')}".rstrip(), "",
+             f"Issue #{job.get('issue')}, branch `{job.get('branch')}`, "
+             f"PR #{job.get('pr') or '-'}. Stage when logged: {job.get('stage')}, "
+             f"round {job.get('round')}.", "",
+             "Every agent call this job made, in order. The prompt each call got is in "
+             "`calls/NNN-<role>.prompt.md` and its last reply in `calls/NNN-<role>.reply.md`; "
+             "the role's standing instructions are `factory/agents/<role>.md`. "
+             "Secrets are redacted.", "",
+             "| # | role | model | round | tokens in | tokens out | steps | seconds | result |",
+             "|---|------|-------|-------|-----------|------------|-------|---------|--------|"]
+    tin = tout = 0
+    for i, r in enumerate(rows, 1):
+        tin += int(r.get("tokens_in") or 0)
+        tout += int(r.get("tokens_out") or 0)
+        result = "ok" if r.get("ok") else "failed: " + scrub(str(r.get("error") or ""))[:80].replace("|", "/").replace("\n", " ")
+        lines.append(f"| {i} | {r.get('role')} | {r.get('provider')}/{r.get('model')} | "
+                     f"{r.get('round') or '-'} | {r.get('tokens_in', 0)} | {r.get('tokens_out', 0)} | "
+                     f"{r.get('steps', 0)}/{r.get('step_cap', '-')} | "
+                     f"{round((r.get('duration_ms') or 0) / 1000)} | {result} |")
+    lines += ["", f"{len(rows)} calls, {tin} tokens in, {tout} tokens out.", ""]
+    return "\n".join(lines)
+
+
+def cmd_write(job_id, out=None):
+    src = JOBS / job_id
+    if not (src / "job.json").is_file():
+        die(f"no job {job_id}: only a job's work on the problem is logged")
+    job = json.loads((src / "job.json").read_text())
+    base = Path(out) if out else Path(job["worktree"])
+    dest = base / LOGS["dir"] / job_id
+    if dest.exists():
+        shutil.rmtree(dest)         # re-rendered whole: a re-run never leaves stale files
+    dest.mkdir(parents=True)
+    secrets = known_secrets()
+
+    def put(rel, text):
+        path = dest / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(capped(scrub(text, secrets)))
+
+    rows = []
+    usage = src / "usage.jsonl"
+    if usage.exists():
+        for line in usage.read_text().splitlines():
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        put("usage.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+    for path in sorted((src / "logs").glob("*.md")) if (src / "logs").is_dir() else []:
+        put(f"calls/{path.name}", path.read_text(encoding="utf-8", errors="replace"))
+    for pattern in OUTPUTS:
+        for path in sorted(src.glob(pattern)):
+            put(f"outputs/{path.relative_to(src)}", path.read_text(encoding="utf-8", errors="replace"))
+    put("README.md", summary(job, rows))
+    print(dest)
+
+
+def main(argv):
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return
+    cmd, args = argv[0], argv[1:]
+    if cmd == "write" and args:
+        out = args[args.index("--out") + 1] if "--out" in args else None
+        cmd_write(args[0], out)
+    elif cmd == "check" and args:
+        cmd_check(args)
+    elif cmd == "scrub":
+        sys.stdout.write(scrub(sys.stdin.read()))
+    else:
+        die(__doc__.strip())
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

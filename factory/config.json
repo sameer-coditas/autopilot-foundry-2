@@ -53,6 +53,12 @@
     "max_minutes": 0,
     "halt_at_pct": 80
   },
+  "logs": {
+    "_comment": "The trail the judges read. When a job merges, `job merge` commits factory-logs/<job-id>/ to its branch: every agent call's prompt, last reply, model and tokens, and the files the agents wrote, all passed through factory/bin/trail's secret scrub and check. Only jobs are logged, never installing or setting up the factory. commit false turns it off.",
+    "commit": true,
+    "dir": "factory-logs",
+    "max_file_kb": 64
+  },
   "floor": {
     "_comment": "The buildathon's Factory Floor big screen. factory/bin/floor sends `stages` when a run starts, a heartbeat every `heartbeat_s`, and `done` once the queue is drained. The token is FACTORY_FLOOR_TOKEN in .env; without it nothing is sent. FACTORY_FLOOR_URL overrides `endpoint`.",
     "endpoint": "https://factory-floor.therixai.com/v1/events",

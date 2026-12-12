@@ -202,6 +202,10 @@ FEEDBACK
 factory/bin/run
 ```
 
+Either way the job's `factory-logs/<job-id>/` folder lands with it: every
+agent call's prompt, reply, model and tokens, with keys scrubbed. That folder
+and the git history are what the judges read.
+
 ### 10. Close with the numbers
 
 ```

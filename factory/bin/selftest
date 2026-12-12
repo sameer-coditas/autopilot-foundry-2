@@ -771,6 +771,124 @@ def _():
     assert run.count('floor("done")') == 1, "bin/run sends done from more than one place"
 
 
+# ---- The trail: factory-logs/ ----------------------------------------------
+
+TRAIL_SECRETS = {"BUILDATHON_API_KEY": "llm_selftest0123456789abcd",
+                 "FACTORY_FLOOR_TOKEN": "ft_selftest0123456789abcd",
+                 "OPENROUTER_API_KEY": "sk-or-v1-selftest0123456789abcdef",
+                 "GH_TOKEN": "gho_selftest0123456789ABCDEFGH",
+                 "MY_APP_SECRET": "plain-value-from-the-env"}
+TRAIL_SAMPLE = """Authorization: Bearer abcdefghijklmnop12345
+curl -H "Authorization: token ghp_ABCDEFGHIJKLMNOPQRSTUV123456" api
+BUILDATHON_API_KEY=llm_selftest0123456789abcd
+the floor token is ft_selftest0123456789abcd and the model key sk-or-v1-selftest0123456789abcdef
+gh says gho_selftest0123456789ABCDEFGH; the app secret is plain-value-from-the-env
+DATABASE_URL=postgres://app:s3cretpass@localhost:5432/app
+password: hunter22x
+"""
+TRAIL_KEEP = ["api_key_env: BUILDATHON_API_KEY",
+              "const token = process.env.FACTORY_FLOOR_TOKEN",
+              "const [key, setKey] = useState(null)",
+              "authorization: string"]
+
+
+def trail(*args, stdin=None):
+    import os
+    env = dict(os.environ, **TRAIL_SECRETS)
+    return subprocess.run([str(BIN / "trail"), *args], cwd=REPO, env=env, input=stdin,
+                          capture_output=True, text=True, timeout=30)
+
+
+@check("factory-logs never carry a key: trail scrubs it, and its check refuses what scrub missed")
+def _():
+    sample = TRAIL_SAMPLE + "\n".join(TRAIL_KEEP) + "\n"
+    out = trail("scrub", stdin=sample)
+    assert out.returncode == 0, f"trail scrub exited {out.returncode}: {out.stderr}"
+    for value in list(TRAIL_SECRETS.values()) + ["abcdefghijklmnop12345", "s3cretpass", "hunter22x",
+                                                 "ghp_ABCDEFGHIJKLMNOPQRSTUV123456"]:
+        assert value not in out.stdout, f"trail scrub left a secret in: {value[:6]}..."
+    for line in TRAIL_KEEP:
+        assert line in out.stdout, f"trail scrub mangled ordinary code: {line!r}"
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = Path(tmp) / "raw.md"
+        raw.write_text(sample)
+        bad = trail("check", str(raw))
+        assert bad.returncode == 1, "trail check passed a file full of secrets"
+        for value in TRAIL_SECRETS.values():
+            assert value not in bad.stdout + bad.stderr, "trail check printed the secret it found"
+        clean = Path(tmp) / "clean.md"
+        clean.write_text(out.stdout)
+        ok = trail("check", str(clean))
+        assert ok.returncode == 0, f"trail check refused its own scrubbed output: {ok.stdout}"
+
+
+@check("only a job's work on the problem reaches factory-logs, never the setup")
+def _():
+    import shutil
+    import tempfile
+    bootstrap = trail("write", "bootstrap", "--out", tempfile.gettempdir())
+    assert bootstrap.returncode != 0, "the planner's bootstrap run (factory setup) got a trail"
+    jid = "999-selftest-trail"
+    src = FACTORY / "jobs" / jid
+    made_jobs = not (FACTORY / "jobs").exists()
+    try:
+        (src / "logs").mkdir(parents=True)
+        (src / "round-1").mkdir()
+        (src / "job.json").write_text(json.dumps({
+            "id": jid, "issue": 1, "title": "Selftest", "branch": f"factory/{jid}", "pr": 7,
+            "stage": "merging", "round": 1, "worktree": str(REPO / ".worktrees" / jid)}))
+        (src / "logs" / "001-builder.prompt.md").write_text(
+            f"Job: {jid}. Main checkout: {REPO}. key BUILDATHON_API_KEY=llm_selftest0123456789abcd\n")
+        (src / "logs" / "001-builder.reply.md").write_text("Model: x. Result: ok.\n\ndone ft_selftest0123456789abcd\n")
+        (src / "usage.jsonl").write_text(json.dumps({"role": "builder", "model": "m", "provider": "p",
+                                                     "tokens_in": 10, "tokens_out": 2, "ok": True}) + "\n")
+        (src / "spec.md").write_text("# Spec\n")
+        (src / "round-1" / "review-code.md").write_text("PASS\n")
+        (src / "round-1" / "checks.log").write_text("env dump MY_APP_SECRET=plain-value-from-the-env\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            res = trail("write", jid, "--out", tmp)
+            assert res.returncode == 0, f"trail write failed: {res.stderr}"
+            dest = Path(tmp) / CONFIG.get("logs", {}).get("dir", "factory-logs") / jid
+            files = {str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file()}
+            for want in ("README.md", "usage.jsonl", "calls/001-builder.prompt.md",
+                         "calls/001-builder.reply.md", "outputs/spec.md", "outputs/round-1/review-code.md"):
+                assert want in files, f"factory-logs/{jid}/ has no {want}"
+            assert not any(f.endswith(".log") for f in files), "raw command logs reached factory-logs"
+            text = "".join(p.read_text() for p in dest.rglob("*") if p.is_file())
+            for value in TRAIL_SECRETS.values():
+                assert value not in text, "a secret reached factory-logs"
+            assert str(REPO) not in text, "this machine's path reached factory-logs"
+            assert trail("check", str(dest)).returncode == 0, "trail check refused trail write's own output"
+    finally:
+        shutil.rmtree(src, ignore_errors=True)
+        if made_jobs:
+            shutil.rmtree(FACTORY / "jobs", ignore_errors=True)
+
+
+@check("the trail is committed with the job's own merge, after the gate, and on escalation")
+def _():
+    job = read(BIN / "job")
+    merge = job[job.index("def cmd_merge"):]
+    assert merge.index("commit_trail(job)") > merge.index('"--merge"'), \
+        "the trail is committed before the merge gate"
+    assert merge.index("commit_trail(job)") < merge.index('git(job, "push"'), \
+        "the trail is committed after the branch is pushed, so it never lands"
+    trail_fn = job[job.index("def commit_trail"):job.index("def cmd_merge")]
+    assert '"check"' in trail_fn and "rmtree" in trail_fn, \
+        "job merge commits the trail without the secret check refusing it"
+    esc = job[job.index('if stage == "needs-human":\n        # A person'):]
+    assert "commit_trail(job)" in esc[:400], "an escalated PR merged by hand would carry no trail"
+    agent = read(BIN / "agent")
+    assert ".reply.md" in agent and ".prompt.md" in agent, "bin/agent no longer keeps each call's prompt and reply"
+    logs_dir = CONFIG.get("logs", {}).get("dir", "factory-logs")
+    for path in (REPO / "install.sh", BIN / "bootstrap"):
+        if path.exists():
+            assert logs_dir not in read(path), f"{path.name} ignores {logs_dir}/, so it never lands"
+    if (REPO / "install.sh").exists():
+        assert "factory/bin/trail" in read(REPO / "install.sh"), "install.sh does not ship bin/trail"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:

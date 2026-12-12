@@ -31,6 +31,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -763,6 +764,10 @@ def advance(job, stage):
         set_status(job["issue"], STATUS["queue"])
 
     if stage == "needs-human":
+        # A person may merge an escalated PR by hand, which skips `job merge`:
+        # put the trail on the branch now so it lands on the base branch either way.
+        if job["pr"] and commit_trail(job):
+            git(job, "push", "origin", job["branch"], check=False)
         body = f"### Factory: needs a human\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
         if job["pr"]:
             if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
@@ -905,6 +910,40 @@ def cmd_queue():
         print("\t".join(str(c) for c in row))
 
 
+def commit_trail(job):
+    """Commit the job's agent logs and prompts to its branch as factory-logs/<id>/.
+
+    It runs after the merge gate, so it reaches the base branch with the job's
+    own merge and nothing else. factory/bin/trail renders the folder with every
+    secret scrubbed, and its `check` is a second look: if it still finds one,
+    the folder is deleted and nothing is committed. The trail is best effort; a
+    failure here never holds up the merge.
+    """
+    logs = CONFIG.get("logs", {})
+    if not logs.get("commit", True) or not Path(job["worktree"]).is_dir():
+        return False
+    rel = f"{logs.get('dir', 'factory-logs')}/{job['id']}"
+    folder = Path(job["worktree"]) / rel
+    trail = str(BIN / "trail")
+    try:
+        run([trail, "write", job["id"]])
+        check = run([trail, "check", str(folder)], check=False)
+        if check.returncode != 0:
+            shutil.rmtree(folder, ignore_errors=True)
+            print(f"job: {job['id']}: not committing {rel}, the secret check failed:\n"
+                  + check.stdout.strip(), file=sys.stderr)
+            return False
+        git(job, "add", "--", rel)
+        if git(job, "diff", "--cached", "--quiet", "--", rel, check=False).returncode == 0:
+            return False                             # nothing new since the last commit
+        git(job, "commit", "--quiet", "--no-verify", "-m",
+            f"factory: agent logs for {job['id']}", "--", rel)
+        return True
+    except Refused as e:
+        print(f"job: {job['id']}: could not commit {rel}: {e}", file=sys.stderr)
+        return False
+
+
 def cmd_merge(job):
     sync(job)
     if job["stage"] == "approve":
@@ -930,6 +969,7 @@ def cmd_merge(job):
     if gate.returncode != 0:
         return fail(f"The gate failed after syncing with {BASE}. "
                     f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
+    commit_trail(job)
     try:
         git(job, "push", "origin", job["branch"])
         if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
