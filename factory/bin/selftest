@@ -801,6 +801,27 @@ def _():
         "the builder is never told it may be handed a half-merged tree"
 
 
+@check("detect --verify checks a clean checkout, not the root and its job worktrees")
+def _():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        # A test runner started at the root sees .worktrees/; this one fails if it does.
+        (repo / "Makefile").write_text("test:\n\ttest ! -e .worktrees\n")
+        git = lambda *a: subprocess.run(["git", *a], cwd=repo, capture_output=True, text=True)
+        git("init", "-q")
+        git("add", "Makefile")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+        (repo / ".worktrees" / "001-left-behind").mkdir(parents=True)
+        res = subprocess.run([str(BIN / "detect"), str(repo), "--verify"],
+                             capture_output=True, text=True)
+        assert res.returncode == 0, \
+            f"detect --verify ran in the root, among the job worktrees:\n{res.stdout}{res.stderr}"
+        leftover = git("worktree", "list").stdout.strip().splitlines()
+        assert len(leftover) == 1, f"detect left its clean checkout registered: {leftover}"
+
+
 @check("checks.sh starts what the tests need before running them")
 def _():
     det = read(BIN / "detect")

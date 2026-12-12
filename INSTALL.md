@@ -172,7 +172,9 @@ open http://localhost:8000/dashboard.html.
 
 Each job works in its own git worktree, a full checkout at `.worktrees/<job-id>`
 (gitignored). A tool run from the repo root that doesn't read `.gitignore` sees
-those copies too; exclude `.worktrees/` in its config.
+those copies too; exclude `.worktrees/` in its config. The factory itself never
+runs checks from the root: the gate runs them in the job's worktree, and
+`detect --verify` in a clean checkout of HEAD.
 ```
 
 **`.gitignore`.** Append these, if `install.sh` hasn't already:
