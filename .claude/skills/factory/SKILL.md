@@ -110,6 +110,13 @@ Run it with the Bash tool in the **background**, so `concurrency` jobs really do
 run at once, and advance a job when its call returns. While agents run, don't
 poll and don't wait: end your turn with a one-line status.
 
+**Every one of these calls takes many minutes** and prints nothing until it is
+done. Give it a timeout of at least ten minutes, and do not interrupt it: a
+killed call spends its tokens and writes nothing, leaving a `*.prompt.md` in
+`factory/jobs/<job>/logs/` with no `*.reply.md` beside it. That missing pair is
+how you tell a timeout from a failure — and retrying at the same short timeout
+only spends the call again.
+
 Agents that open pages get ports. With `n` the job number (`004` → 4), the
 builder gets `5100 + 10n`, the `ux` reviewer `5101 + 10n`, the `ui` reviewer
 `5102 + 10n` and `qa` `5103 + 10n` (`ports` in `config.json`). Pass it with `--port`.
