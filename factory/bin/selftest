@@ -518,6 +518,18 @@ def _():
         "the dashboard never shows the shadow cost"
 
 
+@check("the dashboard does not poll for files that cannot exist yet")
+def _():
+    dash = read(FACTORY / "dashboard.html")
+    load = dash[dash.index("async function loadJobs"):]
+    load = load[:load.index("\n}")]
+    assert re.search(r"\\d\{3\}-", load), \
+        "loadJobs fetches every folder under jobs/, including ones that are not jobs"
+    rv = dash[dash.index("async function roundVerdicts"):dash.index("function chip(")]
+    assert "job.reviews?.[r]" in rv, \
+        "the current round fetches each review file, 404ing until that reviewer runs"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:

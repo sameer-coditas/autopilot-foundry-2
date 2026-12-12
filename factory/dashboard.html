@@ -418,11 +418,19 @@ async function roundVerdicts(job, n) {
   const key = `${job.id}/${n}`
   if (roundCache.has(key)) return roundCache.get(key)
   const dir = `jobs/${job.id}/round-${n}/`
-  const v = { gate: verdictOf(await fetchFirst(dir + 'checks.md')), reviews: {} }
+  const current = n === job.round
+  const v = { gate: current && job.gate ? job.gate : verdictOf(await fetchFirst(dir + 'checks.md')),
+              reviews: {} }
   if (v.gate === 'PASS') {
-    await Promise.all(Object.keys(job.agents?.reviewers || {}).map(async (r) => {
-      v.reviews[r] = verdictOf(await fetchFirst(`${dir}review-${r}.md`))
-    }))
+    const lenses = Object.keys(job.agents?.reviewers || {})
+    if (current) {
+      // bin/job sync already resolved this round's verdicts into job.json.
+      for (const r of lenses) v.reviews[r] = job.reviews?.[r] ?? 'pending'
+    } else {
+      await Promise.all(lenses.map(async (r) => {
+        v.reviews[r] = verdictOf(await fetchFirst(`${dir}review-${r}.md`))
+      }))
+    }
   }
   const settled = v.gate === 'FAIL' || (v.gate === 'PASS' && Object.values(v.reviews).every((x) => x === 'PASS' || x === 'CHANGES'))
   if (settled && n < job.round) roundCache.set(key, v)
@@ -630,6 +638,7 @@ async function loadJobs() {
     .map((a) => decodeURIComponent(a.getAttribute('href')))
     .filter((h) => h.endsWith('/'))
     .map((h) => h.slice(0, -1))
+    .filter((id) => /^\d{3}-/.test(id))
     .sort()
   const loaded = await Promise.all(ids.map(async (id) => {
     try { return JSON.parse(await fetchText(`jobs/${id}/job.json`)) } catch { return null }
