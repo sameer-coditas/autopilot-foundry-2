@@ -128,17 +128,27 @@ no API key and no credits.
 
 ```bash
 cp .env.example .env
-# BUILDATHON_API_KEY=llm_...        the team token, for the default provider
-# OPENROUTER_API_KEY=sk-or-v1-...   only for --profile openrouter
+# every one of these is optional — with none of them the factory runs free
+# BUILDATHON_API_KEY=llm_...        switches to the buildathon endpoint (therix)
+# OPENROUTER_API_KEY=sk-or-v1-...   switches to OpenRouter
+# FACTORY_PROFILE=free              names a profile outright, whatever keys are set
 # FACTORY_FLOOR_TOKEN=...           the big screen's token (see Factory Floor below)
 ```
 
-**The buildathon model is the only model by default.** Every role, every
-reviewer and QA run on `qwen3-coder-next` behind the organizers'
-OpenAI-compatible endpoint, set in `provider` in `factory/models.json`. There is
-no fallback model: the factory retries a 502/503 (a GPU restarting), and a call
-that still fails stops its job. If the endpoint is down or has closed, rerun with
-`--profile free`. The
+**The default costs nothing and needs no key.** Every role runs on opencode's
+free tier, spread across families on purpose: the reconciler never shares a
+family with the reviewers it rules between, the approver never shares one with
+the builder whose work it signs off, and QA runs a vision model so it can read
+the screenshots it takes. `factory/bin/agent --models` prints the whole set.
+
+**A key in the environment chooses a different set, and says so.** With
+`BUILDATHON_API_KEY` set, every role runs on `qwen3-coder-next` behind the
+organizers' endpoint at `tokens.therixai.com` — the `therix` profile — and each
+call prints which profile it picked, so it is never a silent switch. With
+`OPENROUTER_API_KEY`, the `openrouter` profile. `FACTORY_PROFILE` names one
+outright and beats both, and `--profile` on the command line beats everything.
+When a therix call fails twice the role's fallback runs on the free tier, so a
+dead endpoint degrades instead of stopping the job. That
 endpoint is shared and slow (about 12–15 tokens a second), so `config.json`
 runs one job at a time, runs reviewers one after another
 (`reviewers_in_parallel: false`) and gives each stage a longer deadline.

@@ -5,6 +5,10 @@ Usage:
   agent <role> <job-id> [--round N] [--port P] [--profile <name>] [-- <extra prompt>]
   agent --models [--profile <name>]     print the resolved model for every role
 
+Without --profile the factory runs opencode's free tier, which needs no key.
+FACTORY_PROFILE names a profile; failing that, BUILDATHON_API_KEY selects
+`therix` and OPENROUTER_API_KEY selects `openrouter`.
+
 `role` is an agent in factory/agents/ (intake, spec-writer, builder, approver, qa) or
 a reviewer lens (code, security, ux, ui), whose model comes from the job's routing.
 
@@ -83,6 +87,28 @@ def load_dotenv(path=None):
 
 def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# A key in the environment is a deliberate act, so it picks the model set. The
+# order matters only when someone has both: the buildathon's own key wins,
+# because that is the key handed out for the event.
+PROFILE_BY_KEY = (("BUILDATHON_API_KEY", "therix"), ("OPENROUTER_API_KEY", "openrouter"))
+
+
+def default_profile():
+    """The model set to use when --profile was not given.
+
+    No keys at all means opencode's free tier, so a fresh clone runs. Set
+    FACTORY_PROFILE to name a profile outright; otherwise a provider key in the
+    environment (or .env) selects the profile that key belongs to.
+    """
+    named = os.environ.get("FACTORY_PROFILE", "").strip()
+    if named:
+        return named
+    for env, prof in PROFILE_BY_KEY:
+        if os.environ.get(env, "").strip():
+            return prof
+    return None
 
 
 def profile(name):
@@ -421,9 +447,17 @@ def main(argv):
         i = argv.index("--profile")
         prof = argv[i + 1]
         del argv[i:i + 2]
+    chosen_by_env = prof is None
+    prof = prof or default_profile()
     cfg = profile(prof)
+    if prof and chosen_by_env:
+        # Never silent: a key in .env changing which models run is exactly the
+        # kind of thing that is discovered later, in a cost report.
+        print(f"agent: {prof} profile (from the environment); "
+              f"--profile free runs the free tier instead", file=sys.stderr)
 
     if argv[0] == "--models":
+        print(f"profile      {prof or 'free (default)'}")
         print(f"provider     {cfg['provider']['id']}"
               + (f"  (fallbacks on {fallback_provider(cfg)})"
                  if cfg["provider"].get("fallback_provider") else ""))
