@@ -42,6 +42,7 @@ FILES=(
   factory/bin/agent factory/bin/detect factory/bin/gate factory/bin/issues
   factory/bin/github factory/bin/job factory/bin/problem factory/bin/pw
   factory/bin/route factory/bin/run factory/bin/selftest factory/bin/floor
+  factory/bin/trail
   factory/config.json factory/models.json factory/checks.sh
   factory/dashboard.html factory/issues.md
   .opencode/command/factory.md .opencode/command/factory-plan.md

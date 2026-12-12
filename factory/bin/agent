@@ -501,6 +501,12 @@ def main(argv):
         if n < len(attempts):
             time.sleep(backoff[min(n - 1, len(backoff) - 1)])
 
+    # The call's last reply sits next to its prompt: factory/bin/trail turns the
+    # pair into the job's entry in factory-logs/ when the job merges.
+    (logs / f"{seq:03d}-{role}.reply.md").write_text(
+        f"Model: {provider}/{candidate}. "
+        f"Result: {'ok' if result['ok'] else 'failed: ' + str(result.get('error'))}.\n\n"
+        + (result.get("final_text") or "").strip() + "\n")
     subprocess.run([str(FACTORY / "bin" / "job"), "sync", job_id], capture_output=True)
     if not result["ok"]:
         die(f"{role} failed on every model ({', '.join(f'{p}/{m}' for p, m in attempts)})")

@@ -33,6 +33,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -918,6 +919,10 @@ def advance(job, stage):
         set_status(job["issue"], STATUS["queue"])
 
     if stage == "needs-human":
+        # A person may merge an escalated PR by hand, which skips `job merge`:
+        # put the trail on the branch now so it lands on the base branch either way.
+        if job["pr"] and commit_trail(job):
+            git(job, "push", "origin", job["branch"], check=False)
         body = f"### Factory: needs a human\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
         if job["pr"]:
             if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
@@ -1072,6 +1077,58 @@ def cmd_queue():
         print("\t".join(str(c) for c in row))
 
 
+def commit_trail(job):
+    """Commit the job's agent logs and prompts to its branch as factory-logs/<id>/.
+
+    It runs after the merge gate, so it reaches the base branch with the job's
+    own merge and nothing else. QA runs after a job has merged, so its calls ride
+    along with the next job's merge: every earlier job whose folder is already
+    on the base branch is re-rendered here too.
+
+    factory/bin/trail renders each folder with every secret scrubbed, and its
+    `check` is a second look: a folder it still finds one in is put back as the
+    base branch had it, so nothing unchecked is committed. The trail is best
+    effort; a failure here never holds up the merge.
+    """
+    logs = CONFIG.get("logs", {})
+    work = Path(job["worktree"])
+    if not logs.get("commit", True) or not work.is_dir():
+        return False
+    root = logs.get("dir", "factory-logs")
+    ids = [job["id"]]
+    for path in sorted(JOBS.iterdir()) if JOBS.exists() else []:
+        # Read without the job lock: another job's file is only looked at here.
+        if path.name != job["id"] and (work / root / path.name).is_dir() and (path / "job.json").exists():
+            other = json.loads((path / "job.json").read_text())
+            if other.get("stage") in QA_STAGES | TERMINAL:
+                ids.append(path.name)
+    trail = str(BIN / "trail")
+    try:
+        committed = []
+        for jid in ids:
+            rel = f"{root}/{jid}"
+            res = run([trail, "write", jid, "--out", str(work)], check=False)
+            check = run([trail, "check", str(work / rel)], check=False) if res.returncode == 0 else res
+            if check.returncode != 0:
+                git(job, "checkout", "--", rel, check=False)
+                git(job, "clean", "-fdq", "--", rel, check=False)
+                print(f"job: {job['id']}: not committing {rel}:\n"
+                      + (check.stdout or check.stderr).strip(), file=sys.stderr)
+                continue
+            committed.append(rel)
+        if not committed:
+            return False
+        git(job, "add", "--", *committed)
+        if git(job, "diff", "--cached", "--quiet", "--", *committed, check=False).returncode == 0:
+            return False                             # nothing new since the last commit
+        git(job, "commit", "--quiet", "--no-verify", "-m",
+            f"factory: agent logs for {job['id']}", "--", *committed)
+        return True
+    except Refused as e:
+        print(f"job: {job['id']}: could not commit {root}/: {e}", file=sys.stderr)
+        return False
+
+
 def cmd_merge(job):
     sync(job)
     if job["stage"] == "approve":
@@ -1097,6 +1154,7 @@ def cmd_merge(job):
     if gate.returncode != 0:
         return fail(f"The gate failed after syncing with {BASE}. "
                     f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
+    commit_trail(job)
     try:
         git(job, "push", "origin", job["branch"])
         if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
