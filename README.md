@@ -198,6 +198,31 @@ Issue text never reaches an agent as a prompt. It is quoted into
 `jobs/<id>/issue.md` under a header telling the agent it is data, and only the
 author's and the factory's comments are included.
 
+## When the brief is a PDF
+
+`factory/bin/problem` turns whatever the problem statement arrived as into text
+the planner can read, before any model is called:
+
+```bash
+factory/bin/problem find                 # PROBLEM.md, a .pdf in the root, then README.md
+factory/bin/problem text brief.pdf       # → factory/problem.md, and prints that path
+factory/bin/problem check brief.pdf      # which extractor, and the first lines it got
+factory/bin/agent planner bootstrap -- "Repo: $(pwd). Problem statement: factory/problem.md. ..."
+```
+
+It uses `pdftotext -layout` when poppler is installed, then `pypdf` if it is
+importable, then a built-in reader that needs nothing at all: stdlib `zlib`,
+the PDF text operators, and the `/ToUnicode` tables that a Docs, Word or LaTeX
+export uses to map glyphs back to characters. A file that is already text is
+passed straight through, so running it is never wrong.
+
+It does not do OCR. A scanned PDF has no text in it, and the script says so
+rather than handing the planner an empty brief — OCR it first
+(`ocrmypdf in.pdf out.pdf`) or paste the brief into `PROBLEM.md`.
+
+`install.sh --plan` and `/factory-plan` both run it first, so a PDF in the repo
+root is all the setup there is.
+
 ## Change requests from GitHub issues
 
 The queue stays one file; GitHub is a second way into it. Turn it on in
@@ -380,6 +405,7 @@ factory/
   bin/bootstrap                   one-shot setup (fork, install, detect, plan)
   bin/run                         the orchestrator: drains the queue, no LLM
   bin/issues                      the only writer of issues.md
+  bin/problem                     the brief, PDF or not, as text the planner reads
   bin/github                      GitHub issues in, status and comments back out
   bin/job                         the only writer of job.json; refuses illegal moves; merges
   bin/agent                       runs one agent on its model; records tokens and cost

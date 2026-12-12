@@ -9,7 +9,8 @@
 #
 # Options (after `| bash -s --`, or directly when running the file):
 #   --plan            also run the planner: problem statement -> factory/issues.md
-#   --problem <path>  which file is the problem statement (default: auto-detect)
+#   --problem <path>  which file is the problem statement, .pdf or text
+#                     (default: auto-detect, including a PDF in the repo root)
 #
 # From a local checkout of the factory instead of the network:
 #   FACTORY_SRC=/path/to/autopilot-foundry-2 bash install.sh
@@ -38,8 +39,8 @@ FILES=(
   factory/agents/reviewer-security.md factory/agents/reviewer-ux.md
   factory/agents/reviewer-ui.md factory/agents/reconciler.md factory/agents/approver.md
   factory/bin/agent factory/bin/detect factory/bin/gate factory/bin/issues
-  factory/bin/github factory/bin/job factory/bin/route factory/bin/run
-  factory/bin/selftest factory/bin/floor
+  factory/bin/github factory/bin/job factory/bin/problem factory/bin/route
+  factory/bin/run factory/bin/selftest factory/bin/floor
   factory/config.json factory/models.json factory/checks.sh
   factory/dashboard.html factory/issues.md
   .opencode/command/factory.md .opencode/command/factory-plan.md
@@ -232,11 +233,13 @@ echo
 echo "[5/6] the queue"
 if [ "$DO_PLAN" -eq 1 ]; then
   if [ -z "$PROBLEM" ]; then
-    for c in PROBLEM.md PROBLEM_STATEMENT.md CHALLENGE.md TASK.md REQUIREMENTS.md README.md; do
-      [ -f "$c" ] && { PROBLEM="$c"; break; }
-    done
+    PROBLEM="$(factory/bin/problem find 2>/dev/null || true)"
   fi
   [ -n "$PROBLEM" ] || die "no problem statement found; pass --problem <path>"
+  # A PDF is extracted to factory/problem.md first: the planner's model reads
+  # text, and doing it here means no model is paid to guess at a binary.
+  PROBLEM="$(factory/bin/problem text "$PROBLEM")" \
+    || die "could not read $PROBLEM; convert it by hand into PROBLEM.md"
   say "planning from $PROBLEM (a model call; this takes a few minutes)"
   factory/bin/agent planner bootstrap -- \
     "Repo: $(pwd). Problem statement: $PROBLEM. Author: $(git config user.name 2>/dev/null || echo operator). Date: $(date +%F). Write $(pwd)/factory/issues.md." \

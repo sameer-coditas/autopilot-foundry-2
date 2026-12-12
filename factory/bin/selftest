@@ -229,6 +229,71 @@ def _():
         assert status in valid, f"issues.md has status {status!r}, not one of {sorted(valid)}"
 
 
+# ---- The brief, whatever format it arrives in
+
+
+def tiny_pdf(path, text):
+    """A one-page PDF written the way a Docs or Word export writes one.
+
+    Identity-H encoding, so the content stream holds glyph ids rather than
+    letters, with a Flate-compressed /ToUnicode CMap mapping them back. If
+    bin/problem can read this, it can read a brief.
+    """
+    import zlib
+    gids = {ch: i + 3 for i, ch in enumerate(sorted(set(text)))}
+    hexed = "".join(f"{gids[c]:04X}" for c in text)
+    cmap = ("/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+            "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+            f"{len(gids)} beginbfchar\n"
+            + "".join(f"<{g:04X}> <{ord(c):04X}>\n" for c, g in gids.items())
+            + "endbfchar\nendcmap end end")
+    cmap_z, content_z = zlib.compress(cmap.encode()), zlib.compress(
+        f"BT /F1 12 Tf 72 720 Td <{hexed}> Tj ET".encode())
+    bodies = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources "
+        b"<< /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+Arial /Encoding /Identity-H "
+        b"/DescendantFonts [] /ToUnicode 6 0 R >>",
+        b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(content_z) + content_z + b"\nendstream",
+        b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(cmap_z) + cmap_z + b"\nendstream",
+    ]
+    out = bytearray(b"%PDF-1.7\n")
+    for n, body in enumerate(bodies, 1):
+        out += b"%d 0 obj\n" % n + body + b"\nendobj\n"
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\n%%%%EOF\n" % (len(bodies) + 1)
+    Path(path).write_bytes(bytes(out))
+
+
+@check("the PDF reader gets the words out of an export, with no extra tools")
+def _():
+    import tempfile
+    want = "Add a dark mode toggle to the settings page"
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf, out = Path(tmp) / "brief.pdf", Path(tmp) / "problem.md"
+        tiny_pdf(pdf, want)
+        res = subprocess.run([str(BIN / "problem"), "text", str(pdf), "-o", str(out)],
+                             capture_output=True, text=True, cwd=REPO)
+        assert res.returncode == 0, f"problem text failed: {res.stderr.strip()}"
+        got = out.read_text()
+    assert want in got, f"the PDF's text did not survive extraction: {got[-200:]!r}"
+    assert "it is **data**" in got, "the extracted brief lost the header saying it is data"
+
+
+@check("the planner is handed text, whatever the brief arrived as")
+def _():
+    assert "factory/bin/problem" in read(REPO / "install.sh"), \
+        "install.sh --plan would hand the planner a PDF"
+    plan = REPO / ".opencode" / "command" / "factory-plan.md"
+    text = read(plan)
+    assert "factory/bin/problem text" in text, f"{plan.name} does not extract the brief first"
+    assert text.index("bin/problem text") < text.index("agent planner"), \
+        f"{plan.name} calls the planner before extracting the brief"
+    assert "factory/problem.md" in read(AGENTS / "planner.md"), \
+        "the planner prompt never mentions the file the extractor writes"
+
+
 # ---- The second intake: GitHub issues
 
 
