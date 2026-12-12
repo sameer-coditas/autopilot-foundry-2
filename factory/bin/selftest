@@ -402,6 +402,21 @@ def _():
                 f"{path.name} calls `job {sub}`, which bin/job lacks"
 
 
+@check("every command that calls a model warns that it is slow")
+def _():
+    """A driver's shell tool kills a silent command at its default timeout —
+    120s in some, which is shorter than any agent call the factory makes. The
+    command file is the only place that can tell it otherwise."""
+    for path in drivers():
+        text = flat(path)
+        if "factory/bin/agent" not in text and "factory/bin/run" not in text:
+            continue
+        assert re.search(r"(many|several) minutes", text), \
+            f"{path.name} starts a model call without saying it takes minutes"
+        assert "do not interrupt it" in text or "don't interrupt it" in text, \
+            f"{path.name} does not tell its runner to let the call finish"
+
+
 @check("every driver names only roles bin/agent can resolve")
 def _():
     known = set(MODELS["agents"]) | set(MODELS["reviewer_steps"]) | {"<lens>", "<role>"}

@@ -23,6 +23,19 @@ scanned, stop and tell me — the planner would be planning from an empty brief.
 names one. If it prints `README.md` and the repo clearly has a brief somewhere
 else, pass that path yourself rather than planning from a README.
 
+**The second command takes several minutes** — it is one model call reading the
+brief and the codebase, and it prints nothing until it is done. Run it with a
+timeout of at least ten minutes (`600000` ms if your shell tool counts in
+milliseconds) and do not interrupt it. Killing it wastes the whole call: the
+tokens are spent, nothing is written, and
+`factory/jobs/bootstrap/logs/` is left with a `*.prompt.md` that has no
+`*.reply.md` beside it — that pair is how you tell a timeout from a failure.
+Retrying with the same short timeout only spends the call again.
+
+If `factory/issues.md` already holds a queue, say so and ask me before running
+the planner: it replaces the file, so a re-plan can only give a different split
+of the same brief, and it will overwrite issues I have edited by hand.
+
 The planner writes `factory/issues.md` itself. Don't write it yourself and
 don't edit what it wrote.
 
