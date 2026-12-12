@@ -115,8 +115,9 @@ builder gets `5100 + 10n`, the `ux` reviewer `5101 + 10n`, the `ui` reviewer
 `5102 + 10n` and `qa` `5103 + 10n` (`ports` in `config.json`). Pass it with `--port`.
 
 A failing call is reported by the script and already recorded in `usage.jsonl`
-with its error. The script retries the role's fallback model once by itself; if
-that also fails, stop the job and tell the user.
+with its error. The script retries the role's fallback model once by itself when
+the profile has one (the default has none); if that also fails, stop the job and
+tell the user. Suggest `--profile free` when the buildathon endpoint is down.
 
 ## Advancing a job
 

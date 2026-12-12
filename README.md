@@ -133,11 +133,12 @@ cp .env.example .env
 # FACTORY_FLOOR_TOKEN=...           the big screen's token (see Factory Floor below)
 ```
 
-**The buildathon model is the default for every role.** It is `qwen3-coder-next`
-behind the organizers' OpenAI-compatible endpoint, set in `provider` in
-`factory/models.json`. When a call fails there, the factory retries a 502/503
-(a GPU restarting) and then runs the role's `fallback`, one of opencode's free
-models, so a run keeps going while the endpoint is down or after it closes. The
+**The buildathon model is the only model by default.** Every role, every
+reviewer and QA run on `qwen3-coder-next` behind the organizers'
+OpenAI-compatible endpoint, set in `provider` in `factory/models.json`. There is
+no fallback model: the factory retries a 502/503 (a GPU restarting), and a call
+that still fails stops its job. If the endpoint is down or has closed, rerun with
+`--profile free`. The
 endpoint is shared and slow (about 12–15 tokens a second), so `config.json`
 runs one job at a time, runs reviewers one after another
 (`reviewers_in_parallel: false`) and gives each stage a longer deadline.
@@ -334,7 +335,9 @@ Agent prompts carry **no model**. Every assignment lives in
 | approver | opus | `qwen/qwen4-max` | final judgment, different family from the builder |
 | qa | — | `moonshotai/kimi-k2.7-code` | shell and browser scripting on the merged base branch |
 
-Every role has a fallback model, tried automatically when the primary errors.
+That table is the `openrouter` profile. There, and in `free`, every role has a
+fallback model, tried automatically when the primary errors; the default
+profile has none.
 Prices and ids were verified against the live OpenRouter catalogue on
 2026-12-11.
 

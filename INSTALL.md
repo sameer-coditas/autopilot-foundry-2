@@ -130,8 +130,8 @@ updates), and must exit non-zero on any failure.
 
 **`factory/models.json`.** Every model assignment lives here; the agent prompts
 carry none. The default is the buildathon's hosted `qwen3-coder-next`, which
-needs the team token as `BUILDATHON_API_KEY` in `.env` (copy `.env.example`);
-each role falls back to an opencode free model when it fails. Without a token,
+needs the team token as `BUILDATHON_API_KEY` in `.env` (copy `.env.example`).
+Every role runs on it and there is no fallback model. Without a token,
 run with `--profile free` (opencode's free tier, no key). Change it only if the
 user asks. If they want a paid provider, `profiles.openrouter` is ready and
 needs `OPENROUTER_API_KEY` in `.env`.
