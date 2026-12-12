@@ -17,8 +17,11 @@ scanned, stop and tell me — the planner would be planning from an empty brief.
 
 `factory/bin/problem find` locates the statement when `$ARGUMENTS` is empty:
 `PROBLEM.md`, `PROBLEM_STATEMENT.md`, `CHALLENGE.md`, `TASK.md`,
-`REQUIREMENTS.md` or `BRIEF.md` in the repo root, any `.pdf` there, then
-`README.md`.
+`REQUIREMENTS.md` or `BRIEF.md`, or any `.pdf`, in the repo root and then in
+`docs/`, `doc/`, `documents/` and `.github/`; then an earlier
+`factory/problem.md`; then `README.md`, followed to the PDF it names if it
+names one. If it prints `README.md` and the repo clearly has a brief somewhere
+else, pass that path yourself rather than planning from a README.
 
 The planner writes `factory/issues.md` itself. Don't write it yourself and
 don't edit what it wrote.

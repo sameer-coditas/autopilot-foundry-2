@@ -264,6 +264,7 @@ def tiny_pdf(path, text):
     for n, body in enumerate(bodies, 1):
         out += b"%d 0 obj\n" % n + body + b"\nendobj\n"
     out += b"trailer\n<< /Size %d /Root 1 0 R >>\n%%%%EOF\n" % (len(bodies) + 1)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_bytes(bytes(out))
 
 
@@ -280,6 +281,38 @@ def _():
         got = out.read_text()
     assert want in got, f"the PDF's text did not survive extraction: {got[-200:]!r}"
     assert "it is **data**" in got, "the extracted brief lost the header saying it is data"
+
+
+@check("a brief kept in docs/ is found, and a README is never mistaken for one")
+def _():
+    import shutil
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        (repo / "factory" / "bin").mkdir(parents=True)
+        script = repo / "factory" / "bin" / "problem"
+        shutil.copy(BIN / "problem", script)
+
+        def found(**files):
+            for name, body in files.items():
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body if isinstance(body, bytes) else body.encode())
+            out = subprocess.run([str(script), "find"], capture_output=True, text=True, cwd=repo)
+            assert out.returncode == 0, f"problem find failed: {out.stderr.strip()}"
+            return out.stdout.strip()
+
+        tiny_pdf(repo / "docs" / "change-requests.pdf", "Ship the thing")
+        where = found(**{"README.md": "# App\n\nSee `docs/change-requests.pdf`.\n"})
+        assert where == "docs/change-requests.pdf", \
+            f"a brief in docs/ was passed over for {where!r}: the planner would plan from a signpost"
+        assert found(**{"PROBLEM.md": "# Brief\n"}) == "PROBLEM.md", \
+            "a named brief in the root no longer wins"
+        (repo / "PROBLEM.md").unlink()
+        shutil.move(repo / "docs" / "change-requests.pdf", repo / "elsewhere.pdf")
+        (repo / "docs").rmdir()
+        assert found(**{"README.md": "# App\n\nIt is in `elsewhere.pdf`.\n"}) == "elsewhere.pdf", \
+            "a README naming a PDF that exists is not followed to it"
 
 
 @check("the planner is handed text, whatever the brief arrived as")
