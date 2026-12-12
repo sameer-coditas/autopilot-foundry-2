@@ -149,7 +149,8 @@ First check the big screen will hear from it. Put the floor token in `.env` as
 factory/bin/floor heartbeat --print     # what the screen will get
 ```
 
-The run sends its stages, a heartbeat a minute and `done` at the end. A tile
+The run sends its pipeline, a stage change when a job moves, a heartbeat a
+minute and `done` at the end. A tile
 that goes red (STALLED) means three minutes with no report: is `run` still
 going, and does its output show `floor: ... not sent`?
 

@@ -388,7 +388,8 @@ tool's logs.
 ## Factory Floor big screen
 
 `factory/bin/run` reports to the buildathon's Factory Floor screen while it
-runs: its stages when it starts, a heartbeat every 60 seconds, and `done` once
+runs: its `pipeline` (the stages, in order) when it starts, a `stage_change`
+when a job moves stage, a heartbeat every 60 seconds, and `done` once
 the queue is drained (the first `done` is the finish time, so it is never sent
 while anything is still queued, held, stuck or waiting on a person). Put the
 team's floor token in `.env`; without it nothing is sent:
@@ -402,7 +403,9 @@ The heartbeat reports the stage and what the factory last said, a status
 gate, human interventions (feedback on an escalated job, or a rejection) and
 running token totals per model from the jobs' `usage.jsonl`. It runs on a
 background thread with a short timeout; a report that fails is logged once and
-ignored. To see a message without sending it:
+ignored. Every report also carries the pipeline, and its stage is always one
+from that list, because the screen refuses any other. To see a message without
+sending it:
 
 ```bash
 factory/bin/floor heartbeat --print

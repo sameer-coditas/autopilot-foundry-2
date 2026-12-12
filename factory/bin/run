@@ -17,8 +17,9 @@ human. State lives in files, so killing this and starting it again resumes.
 Each job runs in its own thread; `concurrency` in config.json caps how many.
 
 While it runs it reports to the buildathon's Factory Floor big screen through
-factory/bin/floor: its stages at the start, a heartbeat every minute from a
-background thread, and done once the queue is drained. A report that fails is
+factory/bin/floor: its pipeline (the stages, in order) at the start, a
+stage_change whenever a job moves, a heartbeat every minute from a background
+thread, and done once the queue is drained. A report that fails is
 logged and ignored. Without FACTORY_FLOOR_TOKEN nothing is sent.
 """
 
@@ -27,6 +28,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -362,9 +364,9 @@ def floor(kind, *words, status=None):
     a screen that is down is worth one line, not one a minute.
     """
     args = [str(BIN / "floor"), kind, *words]
-    if kind != "stages":
-        for key, value in (("--stage", FLOOR["stage"]), ("--now", FLOOR["now"]),
-                           ("--status", status or FLOOR["status"])):
+    if kind != "pipeline":
+        for key, value in (("--stages", ",".join(STAGES)), ("--stage", FLOOR["stage"]),
+                           ("--now", FLOOR["now"]), ("--status", status or FLOOR["status"])):
             if value:
                 args += [key, str(value)]
     timeout = float(CONFIG.get("floor", {}).get("timeout_s", 5)) + 10
@@ -383,10 +385,11 @@ def floor(kind, *words, status=None):
 
 
 def floor_start():
-    """Announce the stages and report at once, then every `floor.heartbeat_s` seconds.
+    """Send the pipeline and report at once, then every `floor.heartbeat_s` seconds.
 
-    All of it on a background thread, so even the first reports cannot delay the
-    first job. Returns (stop event, thread).
+    Between heartbeats it looks every couple of seconds for a job that moved
+    stage and sends a stage_change for it. All of it on a background thread, so
+    even the first reports cannot delay the first job. Returns (stop event, thread).
     """
     stop = threading.Event()
     interval = float(CONFIG.get("floor", {}).get("heartbeat_s", 60))
@@ -394,11 +397,18 @@ def floor_start():
 
     def beat():
         try:
-            if floor("stages", *STAGES).startswith("floor: off"):
+            if floor("pipeline", *STAGES).startswith("floor: off"):
                 return
+            sent = FLOOR["stage"]
             floor("heartbeat")
-            while not stop.wait(interval):
-                floor("heartbeat")
+            due = time.monotonic() + interval
+            while not stop.wait(min(2.0, interval)):
+                if FLOOR["stage"] != sent:
+                    sent = FLOOR["stage"]
+                    floor("stage_change")
+                if time.monotonic() >= due:
+                    due = time.monotonic() + interval
+                    floor("heartbeat")
         except Exception as e:               # floor() never raises; this is belt and braces
             with _print_lock:
                 print(f"floor: heartbeats stopped: {type(e).__name__}: {e}", flush=True)
