@@ -50,5 +50,15 @@
     "max_tokens": 0,
     "max_minutes": 0,
     "halt_at_pct": 80
+  },
+  "reporting": {
+    "_comment": "Factory Floor heartbeat reporting. Set FACTORY_FLOOR_SERVER_URL and FACTORY_FLOOR_TEAM_TOKEN in .env or the environment. No-op if either is missing.",
+    "heartbeat_interval_sec": 60,
+    "http_timeout_sec": 5,
+    "rate_limit_per_min": 30
+  },
+  "logging": {
+    "_comment": "Structured execution log. Never logs secrets. Path is relative to the repo root.",
+    "log_file": "logs/factory-execution.log"
   }
 }

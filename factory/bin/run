@@ -32,6 +32,50 @@ PORTS = CONFIG["ports"]
 PROFILE = []
 _print_lock = threading.Lock()
 
+# ---- Reporting & logging (fail-safe: factory runs fine if lib is missing) ----
+
+sys.path.insert(0, str(FACTORY / "lib"))
+try:
+    from reporter import get_reporter, PIPELINE_STAGES
+    from logger import get_logger
+    _reporter = get_reporter()
+    _log = get_logger()
+except Exception:
+    class _NoOp:
+        def __getattr__(self, name):
+            return lambda *a, **kw: None
+    _reporter = _NoOp()
+    _log = _NoOp()
+    PIPELINE_STAGES = []
+
+# Track merged/rejected counts for progress reporting.
+_progress_lock = threading.Lock()
+_merged_count = 0
+_rejected_count = 0
+_total_issues = 0
+
+
+def _inc_merged():
+    global _merged_count
+    with _progress_lock:
+        _merged_count += 1
+        return _merged_count
+
+
+def _inc_rejected():
+    global _rejected_count
+    with _progress_lock:
+        _rejected_count += 1
+        return _rejected_count
+
+
+def _done_count():
+    with _progress_lock:
+        return _merged_count + _rejected_count
+
+
+# ---- Helpers -----------------------------------------------------------------
+
 
 def say(msg):
     with _print_lock:
@@ -74,6 +118,61 @@ def port_for(job_id, offset):
     return PORTS["base"] + PORTS["step"] * n + offset
 
 
+def _sync_usage(job_id):
+    """Push latest per-model token totals from usage.jsonl to the reporter."""
+    try:
+        path = JOBS / job_id / "usage.jsonl"
+        if not path.exists():
+            return
+        totals = {}
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            m = row.get("model", "unknown")
+            slot = totals.setdefault(m, {"in": 0, "out": 0, "cost": 0.0})
+            slot["in"] += int(row.get("tokens_in", 0))
+            slot["out"] += int(row.get("tokens_out", 0))
+            slot["cost"] += float(row.get("cost_usd", 0.0))
+        for model, v in totals.items():
+            _reporter.update_usage(model, v["in"], v["out"], v["cost"])
+    except Exception:
+        pass
+
+
+def _read_test_counts(job_id, round_n):
+    """Return (passed, failed) from the gate log, or (None, None) if not available."""
+    try:
+        log_path = JOBS / job_id / f"round-{round_n}" / "checks.log"
+        if not log_path.exists():
+            return None, None
+        log = log_path.read_text(errors="replace")
+        m = re.search(r"(?:(?P<failed>\d+) failed[,\s]+)?(?P<passed>\d+) passed", log)
+        if m:
+            return int(m.group("passed") or 0), int(m.group("failed") or 0)
+    except Exception:
+        pass
+    return None, None
+
+
+def _gh_repo_url():
+    """Best-effort: return the GitHub repo URL for the done/heartbeat links field."""
+    try:
+        ok, out, _ = sh("git", "-C", str(REPO), "remote", "get-url", "origin")
+        if ok and out:
+            url = out.strip()
+            if url.startswith("git@github.com:"):
+                url = "https://github.com/" + url[len("git@github.com:"):].removesuffix(".git")
+            return url
+    except Exception:
+        pass
+    return None
+
+
 # ---- One job, from wherever it is to wherever it stops ---------------------
 
 
@@ -102,12 +201,19 @@ def drive(job_id):
 
 def fail(job, why):
     say(f"{job['id']} #{job['issue']}: STOPPED — {why}")
+    _log.job_failed(job["id"], job.get("stage", "unknown"), reason=why)
+    _reporter.set_status("blocked", now=f"Blocked on #{job['issue']}: {why[:100]}")
     return False
 
 
 def do_intake(job):
     jid = job["id"]
+    _reporter.set_stage("intake", now=f"Analyzing issue #{job['issue']}", agents_active=1)
+    _log.stage_change(jid, job.get("stage", ""), "intake")
+    _log.agent_start(jid, "intake", model="routed")
     ok, out, err = agent("intake", jid)
+    _log.log("agent_call_done", job_id=jid, role="intake", ok=ok)
+    _sync_usage(jid)
     if not ok:
         return fail(job, f"intake failed: {err or out}")
     decision = (first_line(jid, "intake.md") or "").removeprefix("DECISION:").strip()
@@ -127,43 +233,67 @@ def do_intake(job):
     if not ok:
         return fail(job, err)
     say(f"{jid} #{job['issue']}: intake {decision} → {target}")
+    _log.stage_change(jid, "intake", target)
+    _reporter.set_agents_active(0)
     return True
 
 
 def do_spec(job):
     jid = job["id"]
+    _reporter.set_stage("spec", now=f"Writing specification for issue #{job['issue']}", agents_active=1)
+    _log.stage_change(jid, job.get("stage", ""), "spec")
+    _log.agent_start(jid, "spec-writer", model="routed")
     ok, out, err = agent("spec-writer", jid)
+    _log.log("agent_call_done", job_id=jid, role="spec-writer", ok=ok)
+    _sync_usage(jid)
     if not ok:
         return fail(job, f"spec-writer failed: {err or out}")
     ok, _, err = job_cmd("advance", jid, "build")
     if not ok:
         return fail(job, err)
     say(f"{jid} #{job['issue']}: spec → build round {load(jid)['round']}")
+    _log.stage_change(jid, "spec", "build")
+    _reporter.set_agents_active(0)
     return True
 
 
 def do_build(job):
     jid, n = job["id"], job["round"]
     why = build_reason(job)
+    _reporter.set_stage("build", now=f"Building round {n} for issue #{job['issue']}", agents_active=1)
+    _log.stage_change(jid, job.get("stage", ""), "build")
+    _log.agent_start(jid, "builder", model="routed", round_n=n)
     ok, out, err = agent("builder", jid, why, round_n=n, port=port_for(jid, 0))
+    _log.log("agent_call_done", job_id=jid, role="builder", round=n, ok=ok)
+    _sync_usage(jid)
+    _reporter.set_agents_active(0)
     if not ok:
         return fail(job, f"builder failed: {err or out}")
     status = (first_line(jid, "build.md") or "").removeprefix("STATUS:").strip()
     if status == "BLOCKED":
         ok, _, err = job_cmd("advance", jid, "needs-human")
+        if ok:
+            _reporter.add_human_intervention(reason=f"Builder blocked on round {n}")
+            _log.human_intervention(jid, reason=f"Builder blocked on round {n}")
         return True if ok else fail(job, err)
     ok, _, err = job_cmd("advance", jid, "gate")
     if not ok:
         # One retry: tell the builder exactly why the move was refused.
         say(f"{jid} #{job['issue']}: build refused ({err}); asking the builder again")
+        _log.log("build_retry", job_id=jid, round=n, reason=err)
+        _reporter.set_now(f"Retrying build round {n} — {err[:100]}")
+        _reporter.set_agents_active(1)
         ok2, out2, err2 = agent("builder", jid, f"The factory refused to accept this build: {err}. "
                                 f"Fix that, push, and update build.md.", round_n=n, port=port_for(jid, 0))
+        _sync_usage(jid)
+        _reporter.set_agents_active(0)
         if not ok2:
             return fail(job, f"builder failed: {err2 or out2}")
         ok, _, err = job_cmd("advance", jid, "gate")
         if not ok:
             return fail(job, f"build still refused: {err}")
     say(f"{jid} #{job['issue']}: build round {n} READY → gate")
+    _log.stage_change(jid, "build", "gate")
     return True
 
 
@@ -173,7 +303,6 @@ def build_reason(job):
     prev = JOBS / jid / f"round-{n - 1}"
     feedback = sorted((JOBS / jid).glob("feedback-*.md"))
     if feedback:
-        # Feedback newer than the last round's gate means the human restarted this job.
         checks = prev / "checks.md"
         newer = not checks.exists() or feedback[-1].stat().st_mtime > checks.stat().st_mtime
         if newer:
@@ -193,14 +322,22 @@ def build_reason(job):
 
 def do_gate(job):
     jid = job["id"]
+    n = job["round"]
+    _reporter.set_stage("gate", now=f"Running checks for round {n} of issue #{job['issue']}")
+    _log.stage_change(jid, job.get("stage", ""), "gate")
     ok, out, _ = sh(BIN / "gate", jid)
     say(f"{jid} #{job['issue']}: {out}")
+    passed, failed = _read_test_counts(jid, n)
+    if passed is not None:
+        _reporter.update_tests(passed, failed or 0)
+        _log.gate_result(jid, n, "PASS" if ok else "FAIL", passed=passed, failed=failed or 0)
     target = "review" if ok else "build"
     moved, _, err = job_cmd("advance", jid, target)
     if not moved and not ok:
         moved, _, err = job_cmd("advance", jid, "needs-human")   # rounds exhausted
     if not moved:
         return fail(job, err)
+    _log.stage_change(jid, "gate", target)
     return True
 
 
@@ -212,14 +349,22 @@ def do_review(job):
     offsets = {"ux": 1, "ui": 2}
     if todo:
         say(f"{jid} #{job['issue']}: reviewing — {', '.join(todo)}")
+        _reporter.set_stage("review", now=f"Review round {n}: {', '.join(todo)}", agents_active=len(todo))
+        _log.stage_change(jid, job.get("stage", ""), "review")
+        for r in todo:
+            _log.agent_start(jid, f"reviewer-{r}", model="routed", round_n=n)
         with ThreadPoolExecutor(max_workers=len(todo)) as pool:
             futures = {r: pool.submit(agent, r, jid, round_n=n,
                                       port=port_for(jid, offsets[r]) if r in offsets else None)
                        for r in todo}
             for r, fut in futures.items():
                 ok, out, err = fut.result()
+                _log.log("agent_call_done", job_id=jid, role=f"reviewer-{r}", round=n, ok=ok)
                 if not ok:
+                    _reporter.set_agents_active(0)
                     return fail(job, f"reviewer {r} failed: {err or out}")
+        _sync_usage(jid)
+        _reporter.set_agents_active(0)
     job_cmd("sync", jid)
     job = load(jid)
     verdicts = job["reviews"]
@@ -227,7 +372,12 @@ def do_review(job):
     changes = [r for r, v in verdicts.items() if v == "CHANGES"]
     if len(changes) > 1 and not (JOBS / jid / f"round-{n}" / "findings.md").exists():
         say(f"{jid} #{job['issue']}: {len(changes)} lenses disagree — reconciling")
+        _log.agent_start(jid, "reconciler", model="routed", round_n=n)
+        _reporter.set_now(f"Reconciling {len(changes)} review findings for round {n}")
+        _reporter.set_agents_active(1)
         ok, out, err = agent("reconciler", jid, round_n=n)
+        _sync_usage(jid)
+        _reporter.set_agents_active(0)
         if not ok:
             return fail(job, f"reconciler failed: {err or out}")
     target = "build" if changes else "approve"
@@ -236,13 +386,20 @@ def do_review(job):
         moved, _, err = job_cmd("advance", jid, "needs-human")   # rounds exhausted
     if not moved:
         return fail(job, err)
+    _log.stage_change(jid, "review", target)
     return True
 
 
 def do_approve(job):
     jid = job["id"]
+    _reporter.set_stage("approve", now=f"Final approval check for issue #{job['issue']}", agents_active=1)
+    _log.stage_change(jid, job.get("stage", ""), "approve")
+    _log.agent_start(jid, "approver", model="routed", round_n=job["round"])
     ok, out, err = agent("approver", jid, f"PR: #{job['pr']}. Final round: {job['round']}.",
                          round_n=job["round"])
+    _log.log("agent_call_done", job_id=jid, role="approver", ok=ok)
+    _sync_usage(jid)
+    _reporter.set_agents_active(0)
     if not ok:
         return fail(job, f"approver failed: {err or out}")
     decision = (first_line(jid, "decision.md") or "").strip()
@@ -255,13 +412,23 @@ def do_approve(job):
     if not moved:
         return fail(job, err)
     say(f"{jid} #{job['issue']}: ESCALATE → needs-human")
+    _reporter.add_human_intervention(reason=f"Approver escalated issue #{job['issue']}")
+    _log.human_intervention(jid, reason="Approver escalated")
     return True
 
 
 def do_merging(job):
     jid = job["id"]
+    _reporter.set_stage("merge", now=f"Merging PR for issue #{job['issue']}")
+    _log.stage_change(jid, job.get("stage", ""), "merging")
     ok, out, err = job_cmd("merge", jid)
     say(f"{jid} #{job['issue']}: {out or err}")
+    if ok:
+        _log.job_merged(jid, pr=job.get("pr"), branch=job.get("branch"))
+        n = _inc_merged()
+        _reporter.set_now(f"Merged issue #{job['issue']} — {n} job(s) complete")
+    else:
+        _log.error("merge_failed", job_id=jid, reason=err or out)
     return True
 
 
@@ -294,17 +461,27 @@ def start(row):
         ok, out, err = job_cmd("create", row["issue"])
         if not ok:
             say(f"issue #{row['issue']}: can't start — {err}")
+            _log.error("job_create_failed", issue=row["issue"], reason=err)
             return
         job_id = out.strip()
         say(f"issue #{row['issue']}: created {job_id}")
+        _log.job_created(job_id, row["issue"])
     try:
-        drive(job_id)
-    except Exception as e:                      # one job's crash must not end the run
+        final_stage = drive(job_id)
+        if final_stage == "rejected":
+            _inc_rejected()
+            _log.job_rejected(job_id)
+        elif final_stage in {"needs-human", "needs-info"}:
+            _reporter.add_human_intervention(reason=f"Job {job_id} needs human input")
+            _log.human_intervention(job_id, reason=final_stage)
+    except Exception as e:
         say(f"{job_id}: crashed — {type(e).__name__}: {e}")
+        _log.error("job_crashed", job_id=job_id, exc_type=type(e).__name__, message=str(e))
+        _reporter.set_status("blocked", now=f"Job {job_id} crashed: {type(e).__name__}")
 
 
 def main(argv):
-    global PROFILE
+    global PROFILE, _total_issues
     if argv and argv[0] in {"-h", "--help"}:
         print(__doc__.strip())
         return
@@ -322,15 +499,27 @@ def main(argv):
             print("\t".join(row.values()))
         return
 
+    # Initialise reporting and logging before we do anything else.
+    repo_url = _gh_repo_url()
+    _log.startup(
+        concurrency=CONFIG["concurrency"],
+        config_keys=list(CONFIG.keys()),
+    )
+    _reporter.start(links={"repo": repo_url} if repo_url else None)
+
     if argv and argv[0].isdigit():
         rows = [r for r in queue_rows() if r["issue"] == argv[0]]
         if not rows:
             print(f"run: issue #{argv[0]} isn't in the queue", file=sys.stderr)
+            _reporter.stop()
             sys.exit(1)
         if rows[0]["action"] not in {"new", "resume"}:
             print(f"run: issue #{argv[0]} is {rows[0]['action']}: {rows[0]['note']}", file=sys.stderr)
+            _reporter.stop()
             sys.exit(1)
+        _total_issues = 1
         start(rows[0])
+        _finish(repo_url)
         return
 
     concurrency = CONFIG["concurrency"]
@@ -345,11 +534,14 @@ def main(argv):
         runnable = [r for r in rows if r["action"] in {"new", "resume"}]
         if not runnable:
             break
+        _total_issues = max(_total_issues, len(rows))
         say(f"starting {len(runnable)} job(s), {concurrency} at a time")
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             list(pool.map(start, runnable))
         if once:
             break
+
+    _finish(repo_url)
 
     ok, out, _ = job_cmd("summary")
     print()
@@ -359,6 +551,29 @@ def main(argv):
         print("\nwaiting on a human:")
         for r in waiting:
             print(f"  #{r['issue']} {r['job']}: {r['note']}")
+
+
+def _finish(repo_url):
+    """Send done event, stop heartbeat timer, write final log entry."""
+    merged = _merged_count
+    rejected = _rejected_count
+    total = _total_issues
+
+    _log.factory_done(jobs_merged=merged, jobs_rejected=rejected, total_issues=total)
+
+    if merged > 0:
+        msg = f"Factory complete — {merged} issue(s) merged"
+        if rejected:
+            msg += f", {rejected} rejected"
+        _reporter.on_done(message=msg)
+    elif rejected > 0:
+        # All issues rejected — still send done so the tile doesn't stay STALLED
+        _reporter.on_done(message=f"Factory complete — {rejected} issue(s) rejected")
+    else:
+        # Queue was empty or all waiting on human — send done to close the run
+        _reporter.on_done(message="Factory run complete")
+
+    _reporter.stop()
 
 
 if __name__ == "__main__":

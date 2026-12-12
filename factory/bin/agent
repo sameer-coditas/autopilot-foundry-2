@@ -41,6 +41,16 @@ BUILTIN_PROVIDER = "opencode"
 READ_ONLY = {"intake", "spec-writer", "approver", "reconciler", "reviewer-code",
              "reviewer-security", "reviewer-ux", "reviewer-ui"}
 
+# Logging (fail-safe: factory runs fine if lib is missing)
+sys.path.insert(0, str(FACTORY / "lib"))
+try:
+    from logger import get_logger
+    _log = get_logger()
+except Exception:
+    class _NoOp:
+        def __getattr__(self, name):
+            return lambda *a, **kw: None
+    _log = _NoOp()
 
 
 def die(msg):
@@ -386,22 +396,33 @@ def main(argv):
     backoff = cfg["limits"].get("backoff_s", [10, 30])
     result = None
     for n, candidate in enumerate(attempts):
+        _log.agent_start(job_id, role, candidate, round_n=round_n)
         result = run_once(role, candidate, steps, temperature, prompt, runtime, cfg, timeout)
+        cost = price(candidate, result["tokens_in"], result["tokens_out"], cfg)
         record(job_id, {
             "ts": now(), "job": job_id, "role": role, "agent": agent_name(role),
             "model": candidate, "round": int(round_n) if round_n else None,
             "tokens_in": result["tokens_in"], "tokens_out": result["tokens_out"],
             "tokens_reasoning": result["tokens_reasoning"],
             "tokens_total": result["tokens_in"] + result["tokens_out"],
-            "cost_usd": price(candidate, result["tokens_in"], result["tokens_out"], cfg),
+            "cost_usd": cost,
             "steps": result["steps"], "step_cap": steps, "tool_calls": result["tool_calls"],
             "duration_ms": result["duration_ms"], "ok": result["ok"],
             "error": result.get("error"),
         })
+        _log.agent_done(
+            job_id, role, candidate, ok=result["ok"],
+            tokens_in=result["tokens_in"], tokens_out=result["tokens_out"],
+            cost_usd=cost, duration_ms=result["duration_ms"],
+            steps=result["steps"], tool_calls=result["tool_calls"],
+            error=result.get("error"),
+        )
         if result["ok"]:
             model = candidate
             break
         print(f"agent: {role} on {candidate} failed: {result.get('error')}", file=sys.stderr)
+        _log.error(f"agent attempt failed", job_id=job_id, role=role, model=candidate,
+                   attempt=n + 1, error=result.get("error"))
         if n < len(attempts) - 1:
             time.sleep(backoff[min(n, len(backoff) - 1)])
 
