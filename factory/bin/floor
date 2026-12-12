@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Report the factory's status to the Factory Floor big screen.
+
+Usage:
+  floor stages <stage>...                        announce the pipeline's stages, in order
+  floor heartbeat [--stage S] [--now T] [--status S]
+                                                 one status report, built from the jobs' files
+  floor done [--stage S] [--now T]               the finish message: the first one is the finish time
+  floor <kind> ... --print                       print the message instead of sending it
+
+factory/bin/run calls this: stages when a run starts, a heartbeat every
+`floor.heartbeat_s` seconds while it runs, and done once the queue is drained.
+Running it by hand sends the same messages.
+
+The token is FACTORY_FLOOR_TOKEN, read from the shell or <repo>/.env (the shell
+wins). It is not the model token. Without it reporting is off and every command
+exits 0 having sent nothing. The endpoint is `floor.endpoint` in config.json,
+or FACTORY_FLOOR_URL to override it.
+
+A report must never stop the factory: every failure is printed to stderr and
+this still exits 0. The token is never printed.
+
+Every message's shape is in `message()` below, and nowhere else.
+"""
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+JOBS = FACTORY / "jobs"
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+FLOOR = {k: v for k, v in CONFIG.get("floor", {}).items() if not k.startswith("_")}
+
+# The four words the big screen knows. Anything else is a bug here.
+STATUSES = ("working", "blocked", "waiting_on_human", "done")
+# Job stages where a person has to act before the job moves again.
+WAITING = {"needs-info", "needs-human"}
+# Job stages where nothing more happens to the job.
+FINISHED = {"merged", "rejected", "qa-failed"}
+
+
+def load_dotenv():
+    """<repo>/.env into the environment, without overriding the shell (as bin/agent does)."""
+    path = REPO / ".env"
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.removeprefix("export ").lstrip().partition("=")
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+# ---- What the jobs' files say ----------------------------------------------
+
+
+def jobs():
+    """Every job.json that reads cleanly. A job mid-write is skipped, not fatal."""
+    out = []
+    if not JOBS.is_dir():
+        return out
+    for path in sorted(JOBS.glob("*/job.json")):
+        try:
+            out.append(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def usage_by_model():
+    """Running token totals per model since the start, from every usage.jsonl."""
+    totals = {}
+    for path in sorted(JOBS.glob("*/usage.jsonl")) if JOBS.is_dir() else []:
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue                     # a half-written last line
+            slot = totals.setdefault(row.get("model") or "unknown", [0, 0])
+            slot[0] += int(row.get("tokens_in") or 0)
+            slot[1] += int(row.get("tokens_out") or 0)
+    return [{"model": m, "input_tokens": i, "output_tokens": o}
+            for m, (i, o) in sorted(totals.items())]
+
+
+def tests(all_jobs):
+    """Each job's latest gate result, summed. bin/job sync keeps `tests` current."""
+    passed = failed = 0
+    for j in all_jobs:
+        t = j.get("tests") or {}
+        passed += int(t.get("passed") or 0)
+        failed += int(t.get("failed") or 0)
+    return {"passed": passed, "failed": failed}
+
+
+def human_interventions():
+    """Times a person stepped in: feedback on an escalated job, or a rejection."""
+    if not JOBS.is_dir():
+        return 0
+    return len(list(JOBS.glob("*/feedback-*.md"))) + len(list(JOBS.glob("*/rejection.md")))
+
+
+def running(all_jobs):
+    return [j for j in all_jobs if j.get("stage") not in WAITING | FINISHED]
+
+
+def status_now(all_jobs):
+    if running(all_jobs):
+        return "working"
+    if any(j.get("stage") in WAITING for j in all_jobs):
+        return "waiting_on_human"
+    return "working"
+
+
+def stage_now(all_jobs):
+    """The stage of the running job that moved last; bin/run passes its own instead."""
+    live = running(all_jobs)
+    if not live:
+        return "idle"
+    return max(live, key=lambda j: j.get("stage_since") or j.get("started") or "")["stage"]
+
+
+def now_text(all_jobs):
+    live = running(all_jobs)
+    if live:
+        j = max(live, key=lambda j: j.get("stage_since") or "")
+        return f"#{j.get('issue')} {j.get('title', '')}: {j['stage']}"
+    waiting = [j for j in all_jobs if j.get("stage") in WAITING]
+    if waiting:
+        return f"{len(waiting)} job(s) waiting on a person"
+    return "between jobs"
+
+
+# ---- The messages ----------------------------------------------------------
+
+
+def message(kind, stages=None, stage=None, status=None, now=None):
+    """The one place the wire format lives. Check it against the organizers' guide."""
+    if kind == "stages":
+        return {"type": "stages", "stages": list(stages)}
+    all_jobs = jobs()
+    status = "done" if kind == "done" else (status or status_now(all_jobs))
+    if status not in STATUSES:
+        raise ValueError(f"status must be one of {', '.join(STATUSES)}, not {status!r}")
+    return {
+        "type": kind,                                    # "heartbeat" or "done"
+        "stage": stage or stage_now(all_jobs),
+        "status": status,
+        "now": " ".join((now or now_text(all_jobs)).split())[:140],
+        "tests": tests(all_jobs),
+        "human_interventions": human_interventions(),
+        "usage": {"by_model": usage_by_model()},
+    }
+
+
+def send(body):
+    """POST one message. Returns a line for the log; never raises, never shows the token."""
+    token = os.environ.get(FLOOR.get("token_env", "FACTORY_FLOOR_TOKEN"), "").strip()
+    if not token:
+        return True, f"off: {FLOOR.get('token_env', 'FACTORY_FLOOR_TOKEN')} is not set"
+    url = os.environ.get("FACTORY_FLOOR_URL") or FLOOR.get("endpoint")
+    if not url:
+        return False, "no endpoint: set floor.endpoint in config.json"
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+        "User-Agent": "factory-floor-reporter"})
+    try:
+        with urllib.request.urlopen(req, timeout=float(FLOOR.get("timeout_s", 5))) as res:
+            return True, f"sent {body['type']} ({res.status})"
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read(300).decode("utf-8", "replace")
+        except Exception:
+            detail = ""
+        detail = " ".join(detail.replace(token, "***").split())
+        return False, f"{body['type']} refused: HTTP {e.code} {detail}".rstrip()
+    except Exception as e:                   # timeouts, DNS, refused connections, TLS
+        reason = getattr(e, "reason", e)
+        return False, f"{body['type']} not sent: {type(e).__name__}: {reason}".replace(token, "***")
+
+
+def main(argv):
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return 0
+    kind, rest = argv[0], argv[1:]
+    show, opts, words = False, {}, []
+    while rest:
+        a = rest.pop(0)
+        if a in {"--stage", "--now", "--status"} and rest:
+            opts[a[2:]] = rest.pop(0)
+        elif a == "--print":
+            show = True
+        else:
+            words.append(a)
+    try:
+        if kind == "stages" and words:
+            body = message("stages", stages=words)
+        elif kind in {"heartbeat", "done"} and not words:
+            body = message(kind, **opts)
+        else:
+            print(f"floor: bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}", file=sys.stderr)
+            return 2
+    except Exception as e:                   # a broken report is still not a broken factory
+        print(f"floor: could not build the {kind} message: {type(e).__name__}: {e}", file=sys.stderr)
+        return 0
+    if show:
+        print(json.dumps(body, indent=2))
+        return 0
+    load_dotenv()
+    ok, line = send(body)
+    print(f"floor: {line}", file=sys.stdout if ok else sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
