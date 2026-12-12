@@ -50,6 +50,12 @@ For ACCEPT, rate:
 
 ## Write intake.md
 
+**Write the file. Your reasoning in the reply is not an answer** — the factory
+reads `<job folder>/intake.md` and nothing else, so a decision you only explain
+in chat leaves the job with no decision at all, and the queue calls you again.
+Use the Write tool, on the path in your prompt's job header, and make
+`DECISION:` the very first line of the file with nothing above it.
+
 ```markdown
 DECISION: ACCEPT | NEEDS-INFO | REJECT
 RISK: low | medium | high

@@ -768,6 +768,27 @@ def _():
         f"only the queue may survive a re-install; KEEP also holds {keep.split()[1:]}"
 
 
+@check("an agent's own logs do not count as progress")
+def _():
+    """bin/agent writes logs/<n>-<role>.prompt.md and .reply.md on every call.
+    If the fingerprint counts them, a job that achieved nothing looks like it
+    moved, STUCK never fires, and the run calls the same model for ever."""
+    src = read(BIN / "run")
+    body = src.split("def fingerprint", 1)[1].split("def ", 1)[0]
+    assert "logs" in body, "fingerprint counts every .md under the job, logs included"
+    assert "prompt.md" in read(BIN / "agent") or "logs" in read(BIN / "agent"), \
+        "bin/agent no longer writes the logs this check is about"
+
+
+@check("an agent that answers in chat instead of writing its file is asked once, then escalated")
+def _():
+    body = read(BIN / "run").split("def do_intake", 1)[1].split("\ndef ", 1)[0]
+    assert "asking intake again" in body, \
+        "a missing intake.md fails the job instead of asking the agent to write it"
+    assert '"needs-human"' in body, \
+        "intake with no decision twice must reach a human, not the queue again"
+
+
 @check("bin/run stops instead of retrying a job that makes no progress")
 def _():
     run = read(BIN / "run")
