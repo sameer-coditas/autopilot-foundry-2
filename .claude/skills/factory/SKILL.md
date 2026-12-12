@@ -36,7 +36,14 @@ gate (script)   → checks.sh; FAIL → builder gets the log, no reviewer runs
 reviewers       → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
 approver        → APPROVE: sync origin/<base>, gate, gh pr merge
                   ESCALATE: PR ready, decision as PR comment, issue status needs-human
+qa              → on a fresh worktree of origin/<base>, after any merge:
+                  PASS → merged, issue done
+                  FAIL → qa-failed; bin/job files a queued "Fix: …" issue (fixes: <n>)
+                  BLOCKED → needs-human
 ```
+
+A merged PR is not done. Only a QA pass moves an issue to `done`, and a fix's
+QA pass also moves the issue it fixed.
 
 Issues live in `factory/issues.md`. Pull requests, branches and merges are still
 GitHub, through `gh`.
@@ -57,6 +64,8 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/models.json                     which model runs each agent, and what it costs
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
 <repo>/factory/bin/issues                      the only writer of issues.md
+<repo>/factory/bin/problem                     the problem statement (even a PDF) as text
+<repo>/factory/bin/github                      imports labelled GitHub issues into issues.md
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/agent                       runs one agent on its model; records the tokens
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
@@ -69,9 +78,13 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/jobs/<job-id>/round-<N>/checks.md        the gate's verdict for round N
 <repo>/factory/jobs/<job-id>/round-<N>/review-<r>.md    one per routed reviewer
 <repo>/factory/jobs/<job-id>/decision.md                APPROVE or ESCALATE
+<repo>/factory/jobs/<job-id>/qa.md                      QA: PASS | FAIL | BLOCKED, for the commit tested
+<repo>/factory/jobs/<job-id>/qa/                        QA's screenshots, server and console logs, scripts
+<repo>/factory/jobs/<job-id>/qa-override.md             a human passed QA by hand (`job pass`)
 <repo>/factory/jobs/<job-id>/feedback-<k>.md            the user's feedback on an escalated job
 <repo>/factory/jobs/<job-id>/usage.jsonl               one row per agent call: model, tokens, cost
 <repo>/.worktrees/<job-id>/                    the job's worktree, on factory/<job-id>
+<repo>/.worktrees/<job-id>-qa/                 QA's detached worktree on origin/<base>
 ```
 
 Read `job.json` with `cat` when you need a field. Read agents' files only by
@@ -86,7 +99,7 @@ Every agent runs through one script:
 factory/bin/agent <role> <job-id> [--round N] [--port P] -- <what this call is for>
 ```
 
-`role` is `intake`, `spec-writer`, `builder`, `approver`, or a reviewer lens
+`role` is `intake`, `spec-writer`, `builder`, `approver`, `qa`, or a reviewer lens
 (`code`, `security`, `ux`, `ui`). The script builds the job header, resolves the
 model from `factory/models.json` (reviewers use the model `factory/bin/route`
 recorded on the job), runs it on OpenRouter through opencode, appends a row to
@@ -98,8 +111,8 @@ run at once, and advance a job when its call returns. While agents run, don't
 poll and don't wait: end your turn with a one-line status.
 
 Agents that open pages get ports. With `n` the job number (`004` → 4), the
-builder gets `5100 + 10n`, the `ux` reviewer `5101 + 10n` and the `ui` reviewer
-`5102 + 10n` (`ports` in `config.json`). Pass it with `--port`.
+builder gets `5100 + 10n`, the `ux` reviewer `5101 + 10n`, the `ui` reviewer
+`5102 + 10n` and `qa` `5103 + 10n` (`ports` in `config.json`). Pass it with `--port`.
 
 A failing call is reported by the script and already recorded in `usage.jsonl`
 with its error. The script retries the role's fallback model once by itself; if
@@ -165,13 +178,25 @@ dashboard fills in as they land. When every reviewer has finished:
 **approve.** When the approver returns, read `decision.md`'s first line:
 
 - `APPROVE`: `factory/bin/job merge <id>`. It syncs the branch with the base,
-  runs the gate again, pushes, and merges the PR, ending in `merged`. If any
-  of that fails it moves the job to `needs-human` and says why.
+  runs the gate again, pushes, and merges the PR, ending in `qa`. If any
+  of that fails it moves the job to `needs-human` and says why. Go to **qa**.
 - `ESCALATE`: `factory/bin/job advance <id> needs-human`. It marks the PR ready,
   posts the decision on it and labels the issue `factory:needs-human`.
 
+**qa.** Run `factory/bin/job qa <id>`: it checks out a fresh detached worktree
+of `origin/<base>` and records the commit. Then run
+`factory/bin/agent qa <id> --port <port>`. When it returns, read `qa.md`'s
+first line:
+
+- `QA: PASS`: `factory/bin/job advance <id> merged`. The issue is `done`, and so
+  is any issue this one fixed.
+- `QA: FAIL`: `factory/bin/job advance <id> qa-failed`. It files the bug as a new
+  `queued` issue with the report's steps, screenshots and logs, and comments
+  both issue numbers. The next `factory/bin/job queue` offers it as `new`.
+- `QA: BLOCKED`: `factory/bin/job advance <id> needs-human`.
+
 A job is finished for this run when it reaches `merged`, `rejected`,
-`needs-info` or `needs-human`.
+`needs-info`, `needs-human` or `qa-failed`.
 
 **Stalls.** Every running stage has a deadline in `config.json` `deadlines_min`.
 `factory/bin/job sweep` (which `queue` runs for you) escalates any job that sat
@@ -180,11 +205,17 @@ the queue. A swept job appears as `needs-human` with the reason in
 `decision.md`; restart it with feedback or reject it.
 
 A person can merge a job's PR by hand at any stage. `factory/bin/job queue`
-then moves the job to `merged` and sets the issue's status to `done`; stop any
-agents still running for it.
+then moves the job to `qa`; stop any agents still running for it and go to
+**qa**.
 
 ## /factory run
 
+0. Run `factory/bin/github sync`. When `github_issues.enabled` is false in
+   `config.json` it prints nothing and does nothing; when it is on, it imports
+   the GitHub issues carrying the trigger label into `issues.md` and mirrors
+   the factory's last verdicts back. It needs the network, so if it fails, say
+   so and carry on with the local queue. Run it again at the end of the run so
+   the GitHub side shows what happened.
 1. Run `factory/bin/job queue`. It reads `factory/issues.md`, sweeps stalled
    jobs and checks the budget before deciding anything. Each line is
    `action  issue  job  stage  note`:
@@ -218,7 +249,8 @@ call their agent again; `build` calls the builder, told it is resuming (it reads
 `build.md` and `git log` to see how far the last one got); `gate` runs the
 gate; `review` calls only the lenses whose `review-<r>.md` is missing in
 the current round; `approve` calls the approver again; `merging` runs
-`factory/bin/job merge <id>`. A `needs-info` job the author has answered (a comment under the issue in
+`factory/bin/job merge <id>`; `qa` runs `factory/bin/job qa <id>` and the QA
+agent again. A `needs-info` job the author has answered (a comment under the issue in
 `issues.md`, newer than the factory's question) shows as `resume`: run
 `factory/bin/job advance <id> intake` and go to **intake**.
 
@@ -255,6 +287,19 @@ new feature, ask.
   budget. Go to **build** with
   `The user gave feedback: read feedback-<k>.md and address it, push, and update build.md for round <N>.`
   and continue like any job.
+- **A QA verdict they disagree with**, or QA blocked on something they have
+  fixed: to run QA again on a `needs-human` job whose PR is merged,
+  `factory/bin/job advance <n> qa` and go to **qa**. To overrule a failed or
+  blocked QA, pass their reason verbatim:
+
+  ```bash
+  factory/bin/job pass <n> <<'EOF'
+  <their reason>
+  EOF
+  ```
+
+  It saves `qa-override.md` and moves the issue to `done`. A fix issue QA already
+  filed stays in the queue; tell them, so they can reject it.
 - **Rejecting or benching a `needs-info` or `needs-human` job**: pass their
   reason verbatim on stdin:
 

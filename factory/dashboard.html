@@ -137,7 +137,7 @@
 
   /* Board */
   .board {
-    display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: var(--gap);
+    display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: var(--gap);
     padding: 20px 32px 40px; align-items: start;
   }
   .col { min-width: 0; }
@@ -282,6 +282,10 @@
     font-family: var(--mono); font-size: 12px; background: var(--card);
     padding: 1px 5px; border-radius: 4px;
   }
+  .md img.shot {
+    display: block; max-width: 100%; margin: 8px 0; border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
   .md pre {
     background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
     padding: 12px 14px; overflow-x: auto;
@@ -377,11 +381,12 @@ const COLUMNS = [
   { label: 'Build', who: 'builder · gate', stages: ['build', 'gate'] },
   { label: 'Review', who: 'routed reviewers', stages: ['review'] },
   { label: 'Approve', who: 'approver · merge', stages: ['approve', 'merging'] },
+  { label: 'QA', who: 'qa on the base branch', stages: ['qa', 'qa-failed'] },
   { label: 'Needs human', who: 'you', stages: ['needs-human'], cls: 'human' },
-  { label: 'Done', who: 'merged · rejected', stages: ['merged', 'rejected'], cls: 'merged-col' },
+  { label: 'Done', who: 'QA passed · rejected', stages: ['merged', 'rejected'], cls: 'merged-col' },
 ]
 const STAGES = new Set(COLUMNS.flatMap((c) => c.stages))
-const LIVE = new Set(['intake', 'spec', 'build', 'gate', 'review', 'approve', 'merging'])
+const LIVE = new Set(['intake', 'spec', 'build', 'gate', 'review', 'approve', 'merging', 'qa'])
 const SHORT = { code: 'code', ux: 'ux', ui: 'ui', security: 'sec' }
 
 const $ = (id) => document.getElementById(id)
@@ -484,7 +489,9 @@ function card(job, rounds) {
   const [num, ...slug] = job.id.split('-')
   const flag = needsHuman ? '<span class="flag">your call</span>'
     : job.stage === 'needs-info' ? '<span class="flag wait">asked author</span>'
-    : job.stage === 'rejected' ? '<span class="flag wait">rejected</span>' : ''
+    : job.stage === 'rejected' ? '<span class="flag wait">rejected</span>'
+    : job.stage === 'qa-failed' ? `<span class="flag">QA failed${job.qa?.fix_issue ? ` · fix #${job.qa.fix_issue}` : ''}</span>`
+    : job.fixes ? `<span class="flag wait">fixes #${job.fixes}</span>` : ''
   const risk = job.intake?.risk
   const t = job.tests
   const meta = [
@@ -506,7 +513,8 @@ function card(job, rounds) {
       <div class="links">${links(job)}</div>
       ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
       <div class="meta">${meta}</div>
-      ${needsHuman ? `<div class="hint">${job.pr ? `merge PR #${job.pr} to approve<br>` : ''}or: factory/bin/job feedback &lt;n&gt;</div>` : ''}
+      ${needsHuman && job.qa ? `<div class="hint">QA blocked: factory/bin/job advance &lt;n&gt; qa<br>or: factory/bin/job pass &lt;n&gt;</div>`
+        : needsHuman ? `<div class="hint">${job.pr ? `merge PR #${job.pr} to approve<br>` : ''}or: factory/bin/job feedback &lt;n&gt;</div>` : ''}
     </article>`
 }
 
@@ -660,7 +668,7 @@ async function listFiles(dir) {
   return out
 }
 
-const ORDER = ['issue.md', 'intake.md', 'spec.md', 'build.md', 'decision.md', 'rejection.md']
+const ORDER = ['issue.md', 'intake.md', 'spec.md', 'build.md', 'decision.md', 'qa.md', 'qa-override.md', 'rejection.md']
 const ROUND_ORDER = ['checks', 'review-code', 'review-security', 'review-ux', 'review-ui', 'merge-checks']
 
 function fileRank(path) {
@@ -678,9 +686,9 @@ function sortFiles(files) {
 }
 
 function tone(first) {
-  if (/^(VERDICT:\s*PASS|GATE:\s*PASS|APPROVE|STATUS:\s*READY|DECISION:\s*ACCEPT)$/.test(first)) return 'good'
+  if (/^(VERDICT:\s*PASS|GATE:\s*PASS|QA:\s*PASS|APPROVE|STATUS:\s*READY|DECISION:\s*ACCEPT)$/.test(first)) return 'good'
   if (/^(VERDICT:\s*CHANGES|DECISION:\s*NEEDS-INFO)$/.test(first)) return 'warn'
-  if (/^(ESCALATE|REJECTED|STATUS:\s*BLOCKED|GATE:\s*FAIL|DECISION:\s*REJECT)$/.test(first)) return 'stop'
+  if (/^(ESCALATE|REJECTED|STATUS:\s*BLOCKED|GATE:\s*FAIL|QA:\s*(?:FAIL|BLOCKED)|DECISION:\s*REJECT)$/.test(first)) return 'stop'
   return null
 }
 
@@ -694,6 +702,7 @@ async function refreshDrawer() {
   $('d-links').innerHTML = links(job)
 
   const base = `jobs/${job.id}/`
+  docBase = base
   const files = sortFiles(await listFiles(base))
   if (!openPath || !files.includes(openPath)) openPath = files[0] || null
 
@@ -764,10 +773,15 @@ document.addEventListener('keydown', (e) => {
 
 // ---- Markdown (just enough for the factory's files) ---------------------
 
+// Where the open file's relative links point: QA screenshots live in its job folder.
+let docBase = ''
+
 function inline(s) {
   const codes = []
   s = esc(s).replace(/`([^`]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`)
   s = s
+    .replace(/!\[([^\]]*)\]\(((?:qa(?:-\d+)?\/)[^)\s]+\.(?:png|jpe?g|gif|webp))\)/g,
+      (_, alt, src) => `<a href="${docBase}${src}" target="_blank" rel="noopener"><img class="shot" src="${docBase}${src}" alt="${alt}" loading="lazy"></a>`)
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
     .replace(/\[([^\]]+)\]\(((?:https?:\/\/|\.{0,2}\/|#)[^)\s]*)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')

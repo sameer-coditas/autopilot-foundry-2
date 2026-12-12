@@ -5,7 +5,7 @@ Usage:
   agent <role> <job-id> [--round N] [--port P] [--profile <name>] [-- <extra prompt>]
   agent --models [--profile <name>]     print the resolved model for every role
 
-`role` is an agent in factory/agents/ (intake, spec-writer, builder, approver) or
+`role` is an agent in factory/agents/ (intake, spec-writer, builder, approver, qa) or
 a reviewer lens (code, security, ux, ui), whose model comes from the job's routing.
 
 The agent prompts carry no model: this script resolves one from factory/models.json,
@@ -13,7 +13,8 @@ runs `opencode run --format json`, and appends what the call cost to
 factory/jobs/<job-id>/usage.jsonl. That file is what the dashboard's token and cost
 analytics are built from.
 
-opencode runs with the main checkout as its directory, so an agent can reach both
+opencode runs with the main checkout as its directory (cwd and $PWD, not --dir,
+which opencode 2.x removed), so an agent can reach both
 the job's worktree and its job folder. Read-only roles are denied `edit` at the
 runtime level rather than only in their prompt.
 """
@@ -39,7 +40,7 @@ REVIEW_LENSES = {"code", "security", "ux", "ui"}
 # provider id means an OpenAI-compatible endpoint we configure and key ourselves.
 BUILTIN_PROVIDER = "opencode"
 READ_ONLY = {"intake", "spec-writer", "approver", "reconciler", "reviewer-code",
-             "reviewer-security", "reviewer-ux", "reviewer-ui"}
+             "reviewer-security", "reviewer-ux", "reviewer-ui", "qa"}
 
 
 
@@ -307,16 +308,49 @@ def record(job_id, entry):
         f.write(json.dumps(entry) + "\n")
 
 
-def header(job, job_id, extra, round_n, port):
-    """The prompt header every agent gets, matching the agents' own expectations."""
+def header(job, job_id, extra, round_n, port, role=None):
+    """The prompt header every agent gets, matching the agents' own expectations.
+
+    QA tests the base branch, not the job's branch: its worktree is the detached
+    checkout `job qa` made, and a fix is told which job's criteria to re-check.
+    """
+    qa = role == "qa" and job.get("qa") or {}
+    worktree = qa.get("worktree") or job.get("worktree", "-")
+    branch = f"(detached at origin/{CONFIG['base_branch']})" if qa else job.get("branch", "-")
     line = (f"Job: {job_id}. Job folder: {JOBS / job_id}/. Main checkout: {REPO}. "
-            f"Worktree: {job.get('worktree', '-')}. Branch: {job.get('branch', '-')}. "
+            f"Worktree: {worktree}. Branch: {branch}. "
             f"Base: origin/{CONFIG['base_branch']}. Issue: #{job.get('issue', '-')}.")
+    if qa and job.get("fixes"):
+        line += (f" Fixes: issue #{job['fixes']}"
+                 + (f", job {job['fixes_job']} (factory/jobs/{job['fixes_job']}/)" if job.get("fixes_job") else "")
+                 + "; re-check its acceptance criteria too.")
     if round_n:
         line += f" Round {round_n}."
     if port:
         line += f" Port: {port}."
     return line + ("\n\n" + extra if extra else "")
+
+
+_RUN_FLAGS = None
+
+
+def run_flags():
+    """Flags `opencode run` needs on this machine's opencode, asked once.
+
+    On 2.x, `run` without --standalone hands the call to a shared background
+    server, which keeps running after us and was started without this call's
+    OPENCODE_CONFIG. 1.x has no such flag and would reject it.
+    """
+    global _RUN_FLAGS
+    if _RUN_FLAGS is None:
+        try:
+            res = subprocess.run(["opencode", "run", "--help"], capture_output=True,
+                                 text=True, timeout=30, stdin=subprocess.DEVNULL)
+            help_text = res.stdout + res.stderr
+        except (OSError, subprocess.TimeoutExpired):
+            help_text = ""
+        _RUN_FLAGS = ["--standalone"] if re.search(r"--standalone\b", help_text) else []
+    return _RUN_FLAGS
 
 
 def run_once(role, provider, model, steps, temperature, prompt, runtime, cfg, timeout):
@@ -332,12 +366,15 @@ def run_once(role, provider, model, steps, temperature, prompt, runtime, cfg, ti
                 f"  {key_env}=<your key>\n"
                 f"or export it in your shell (see .env.example), or switch profile\n"
                 f"with --profile free.")
-    cmd = ["opencode", "run", "--dir", str(REPO), "--agent", agent_name(role),
+    # opencode 2.x removed `run --dir` and takes its workspace from $PWD, not the
+    # process's cwd. So no --dir: set both, which every opencode version honours.
+    env["PWD"] = str(REPO)
+    cmd = ["opencode", "run", *run_flags(), "--agent", agent_name(role),
            "--model", f"{provider}/{model}", "--format", "json", "--auto", prompt]
     start = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                              stdin=subprocess.DEVNULL, env=env)
+                              stdin=subprocess.DEVNULL, env=env, cwd=REPO)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"timed out after {timeout}s", "tokens_in": 0, "tokens_out": 0,
                 "tokens_reasoning": 0, "steps": 0, "tool_calls": 0, "final_text": "",
@@ -418,7 +455,9 @@ def main(argv):
     job = json.loads(job_path.read_text()) if job_path.exists() else {}
     model, fallback, steps, temperature = resolve(role, job, cfg)
     runtime = install_runtime(cfg, all_models(cfg))
-    prompt = header(job, job_id, extra, round_n, port)
+    if role == "qa" and not (job.get("qa") or {}).get("commit"):
+        die(f"no QA worktree for {job_id}: run factory/bin/job qa {job_id} first")
+    prompt = header(job, job_id, extra, round_n, port, role)
 
     logs = JOBS / job_id / "logs"
     logs.mkdir(parents=True, exist_ok=True)

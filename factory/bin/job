@@ -13,7 +13,9 @@ Usage:
   job queue                      what /factory run should do with each issue in issues.md
   job create <issue>             new job for a `queued` issue; prints the job id
   job advance <job> <stage>      move a job to <stage>, or refuse
-  job merge <job>                APPROVE → sync with the base branch, gate, merge the PR
+  job merge <job>                APPROVE → sync with the base branch, gate, merge the PR, then qa
+  job qa <job>                   fresh detached worktree on origin/<base> for the QA agent; prints it
+  job pass <job>                 qa-failed or QA-blocked → merged, with your reason (stdin) as qa-override.md
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
@@ -57,13 +59,18 @@ TRANSITIONS = {
     "gate": {"review", "build", "needs-human"},
     "review": {"approve", "build", "needs-human"},
     "approve": {"merging", "needs-human"},
-    "merging": {"needs-human"},
-    "needs-human": {"build", "rejected"},
+    "merging": {"qa", "needs-human"},
+    # A merged PR is not Done: QA runs the base branch and checks the spec's
+    # criteria first. Only a QA pass (or a person, with `job pass`) reaches merged.
+    "qa": {"merged", "qa-failed", "needs-human"},
+    "qa-failed": {"merged"},
+    "needs-human": {"build", "rejected", "qa", "merged"},
 }
 TERMINAL = {"merged", "rejected"}
-# Any unfinished job can move to merged once its PR is merged on GitHub,
-# whether the factory merged it or a person did mid-round.
-WAITING = {"needs-info", "needs-human"}
+# Any unfinished job moves to qa once its PR is merged on GitHub, whether the
+# factory merged it or a person did mid-round.
+WAITING = {"needs-info", "needs-human", "qa-failed"}
+QA_STAGES = {"qa", "qa-failed"}
 CONCURRENCY = CONFIG["concurrency"]
 
 
@@ -412,10 +419,12 @@ def cmd_sweep(dry=False):
         swept.append((job["id"], job["stage"], age, limit))
         if dry:
             continue
+        then = (f"run QA again with `factory/bin/job advance {job['id']} qa`, or pass it by "
+                f"hand with `factory/bin/job pass {job['id']}`" if job.get("qa")
+                else "restart the job with feedback, or reject it")
         escalate(job, f"The job stalled in `{job['stage']}` for {age} minutes, past the "
                       f"{limit}-minute deadline in config.json `deadlines_min`. The agent "
-                      f"for that stage never came back. Nothing was lost: restart the job "
-                      f"with feedback, or reject it.")
+                      f"for that stage never came back. Nothing was lost: {then}.")
         save(advance(sync(job), "needs-human"))
     for job_id, stage, age, limit in swept:
         print(f"{'would sweep' if dry else 'swept'}\t{job_id}\t{stage}\t{age}m > {limit}m")
@@ -566,12 +575,17 @@ def sync(job):
         rd = round_dir(job)
         gate = header(rd / "checks.md").get("GATE") if (rd / "checks.md").exists() else None
         job["gate"] = gate
-        if job["agents"] and job["stage"] in {"review", "approve", "merging", "merged", "needs-human"}:
+        if job["agents"] and job["stage"] in {"review", "approve", "merging", "qa", "qa-failed",
+                                              "merged", "needs-human"}:
             job["reviews"] = {}
             for r in reviewers(job):
                 line = first_line(rd / f"review-{r}.md")
                 m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES)", line or "")
                 job["reviews"][r] = m.group(1) if m else ("pending" if line is None else "invalid")
+    if job.get("qa"):
+        report = d / "qa.md"
+        m = re.fullmatch(r"QA:\s*(PASS|FAIL|BLOCKED)", first_line(report) or "")
+        job["qa"]["result"] = m.group(1) if m else ("pending" if not report.exists() else "invalid")
     job["paths"] = job_paths(job)
     is_stalled, age, limit = stalled(job)
     job["stalled"] = {"minutes": age, "limit": limit} if is_stalled else None
@@ -630,19 +644,158 @@ def next_round(job):
     job["reviews"] = {}
 
 
+def qa_worktree(job):
+    return str(REPO / ".worktrees" / f"{job['id']}-qa")
+
+
+def remove_worktree(path, branch=None):
+    if Path(path).exists():
+        run(["git", "worktree", "remove", "--force", path], check=False)
+    run(["git", "worktree", "prune"], check=False)
+    if branch:
+        run(["git", "branch", "-D", branch], check=False)
+
+
+def check_qa_report(job, want):
+    """qa.md says `QA: <want>` and was written for the commit `job qa` checked out."""
+    report = job_dir(job["id"]) / "qa.md"
+    require(report.exists(), f"no qa.md: run the QA agent first: factory/bin/agent qa {job['id']}")
+    line = first_line(report)
+    require(line == f"QA: {want}", f"qa.md starts with {line!r}, not QA: {want}")
+    commit = header(report).get("COMMIT")
+    require(commit and commit == (job["qa"] or {}).get("commit"),
+            f"qa.md was written for commit {commit or '(none)'}, not the "
+            f"{((job['qa'] or {}).get('commit') or '')[:12]} `job qa` checked out; run QA again")
+    return report
+
+
+def evidence_paths(text, job_id):
+    """Point the report's `qa/...` links at the job folder, for use outside it."""
+    return re.sub(r"(?<=[(`\s])qa/", f"factory/jobs/{job_id}/qa/", text)
+
+
+def as_issue_body(text):
+    """Report text made safe to nest in issues.md: no line can start an issue,
+    end a block or open the comments section."""
+    out = []
+    for line in text.splitlines():
+        if line.strip() == "---":
+            line = "***"
+        line = re.sub(r"^#{1,3} ", "#### ", line)
+        out.append(line)
+    return "\n".join(out)
+
+
+def file_qa_bug(job):
+    """QA failed: file the bug as a new `queued` issue, so the next free builder takes it.
+
+    The new issue points at the root issue, the one that started the chain, so a
+    fix whose own QA fails gets another fix for the same root, and one QA pass
+    at the end closes them all.
+    """
+    d = job_dir(job["id"])
+    report = d / "qa.md"
+    bugs = section(report, "Bugs")
+    require(bugs, "qa.md says QA: FAIL but has no `## Bugs` section to file")
+    root = job.get("fixes") or job["issue"]
+    first = re.search(r"^###\s*Bug\s*\d+\s*:\s*(.+)$", bugs, re.M)
+    title = f"Fix: {first.group(1).strip() if first else job['title']} (QA of #{job['issue']})"
+    summary = section(report, "Summary") or ""
+    body = (f"Filed by the factory's QA. Issue #{job['issue']} ({job['title']}) merged in PR "
+            f"#{job['pr']}, and QA ran `{BASE}` at `{job['qa']['commit']}`: the acceptance "
+            f"criteria below fail. When this fix merges, QA checks issue #{root}'s criteria "
+            f"again too, and both move to Done when they pass.\n\n"
+            f"Original job: `factory/jobs/{job['id']}/`. The spec is `spec.md`, the full QA "
+            f"report `qa.md`, and the screenshots, logs and scripts are in `qa/`.\n\n"
+            f"#### QA summary\n\n{summary}\n\n{bugs}\n")
+    author = fetch_issue(root).get("author") or job.get("author") or operator()
+    res = issues("add", author, title, "--fixes", str(root),
+                 stdin=as_issue_body(evidence_paths(body, job["id"])))
+    return int(res.stdout.strip())
+
+
+def close_qa_chain(job):
+    """A QA pass on a fix also passes every job that waited on that fix."""
+    root = job.get("fixes") or job["issue"]
+    closed = []
+    for other in all_jobs():
+        if other["id"] == job["id"] or other["stage"] != "qa-failed":
+            continue
+        if other["issue"] == root or other.get("fixes") == root:
+            other["qa"]["passed_by"] = job["id"]
+            save(advance(sync(other), "merged"))
+            comment("issue", other["issue"],
+                    f"### Factory QA: PASS\n\nIssue #{job['issue']} fixed what QA found here, "
+                    f"and QA passed on `{BASE}` at `{job['qa']['commit']}` with this issue's "
+                    f"criteria checked again. See `factory/jobs/{job['id']}/qa.md`.")
+            closed.append(other["issue"])
+    return closed
+
+
 def advance(job, stage):
     old = job["stage"]
-    require(stage in TRANSITIONS.get(old, set()) or (stage == "merged" and old not in TERMINAL),
+    hand_merged = stage == "qa" and old not in TERMINAL | QA_STAGES and not job.get("qa")
+    require(stage in TRANSITIONS.get(old, set()) or hand_merged,
             f"{job['id']}: {old} → {stage} is not a legal transition")
     d = job_dir(job["id"])
     decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
     intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
 
-    if stage == "merged":
+    if stage == "qa" and not job.get("qa"):
+        # The PR just merged: by the factory (`merging`) or by a person.
         require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
+        job["qa"] = {"attempts": 0, "commit": None, "worktree": qa_worktree(job),
+                     "result": None, "fix_issue": None, "passed_by": None}
+        remove_worktree(job["worktree"], job["branch"])
+        if old in WAITING:          # a person merged an escalated PR: that approves it
+            set_status(job["issue"], STATUS["queue"])
+        comment("issue", job["issue"],
+                f"### Factory: merged PR #{job['pr']}, QA next\n\nQA runs `{BASE}` and checks "
+                f"every acceptance criterion in the browser. This issue moves to "
+                f"`{STATUS['merged']}` only when that passes.")
+
+    elif stage == "qa":
+        # Again, after QA was blocked and a person fixed the machine.
+        require(old == "needs-human", f"{job['id']}: {old} → qa is not a legal transition")
+        require_slot(job["id"])
+        set_status(job["issue"], STATUS["queue"])
+
+    elif stage == "merged":
+        require(job.get("qa"), f"{job['id']}: only QA can move a job to merged")
+        if old == "qa":
+            check_qa_report(job, "PASS")
+        else:
+            require(job["qa"].get("passed_by") or (d / "qa-override.md").exists(),
+                    f"{job['id']} failed QA: it moves to merged when its fix passes QA, "
+                    f"or by hand with `job pass`")
         set_status(job["issue"], STATUS["merged"])
+        if old == "qa":
+            comment("issue", job["issue"],
+                    f"### Factory QA: PASS\n\n" + (section(d / "qa.md", "Summary") or "")
+                    + f"\n\nTested `{BASE}` at `{job['qa']['commit']}`. Report: "
+                      f"`factory/jobs/{job['id']}/qa.md`.")
+            close_qa_chain(job)
+
+    elif old == "qa" and stage == "qa-failed":
+        check_qa_report(job, "FAIL")
+        n = file_qa_bug(job)
+        job["qa"]["fix_issue"] = n
+        comment("issue", job["issue"],
+                f"### Factory QA: FAIL\n\n" + (section(d / "qa.md", "Summary") or "")
+                + f"\n\nFiled issue #{n} to fix it, with the steps, screenshots and logs. "
+                  f"This issue moves to `{STATUS['merged']}` when that fix passes QA.")
+        set_status(job["issue"], STATUS["qa_failed"])
+
+    elif old == "qa" and stage == "needs-human" and not job.get("stalled"):
+        check_qa_report(job, "BLOCKED")
+        escalate(job, "QA could not test the merged change:\n\n"
+                      + (section(d / "qa.md", "Blocked") or "(no Blocked section in qa.md)")
+                      + f"\n\nFix that, then `factory/bin/job advance {job['id']} qa` to run QA "
+                        f"again, or `factory/bin/job pass {job['id']}` to pass it by hand.")
 
     elif stage == "rejected" and old in WAITING:
+        require(not job.get("qa"), f"{job['id']}'s PR is merged; pass it with `job pass` or "
+                                   f"let its QA fix land, rather than rejecting it")
         require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
         reason = (d / "rejection.md").read_text().split("\n", 1)[1].strip()
         comment("issue", job["issue"], f"### Factory: rejected\n\n{reason}")
@@ -756,6 +909,8 @@ def advance(job, stage):
         require(line == want, f"decision.md starts with {line!r}, not {want}")
 
     elif old == "needs-human":
+        require(not job.get("qa"), f"{job['id']}'s PR is already merged, so there is nothing to "
+                                   f"build: `job advance {job['id']} qa` runs QA again")
         feedback = sorted(d.glob("feedback-*.md"))
         require(feedback and feedback[-1].stat().st_mtime > (d / "decision.md").stat().st_mtime,
                 "use `job feedback` to send a job back to the builder")
@@ -780,6 +935,8 @@ def advance(job, stage):
     if stage in TERMINAL and Path(job["worktree"]).exists():
         run(["git", "worktree", "remove", "--force", job["worktree"]])
         run(["git", "branch", "-D", job["branch"]], check=False)
+    if old == "qa" and stage != "qa" and job.get("qa"):
+        remove_worktree(job["qa"]["worktree"])
 
     job["stage"] = stage
     job["stage_since"] = now()
@@ -809,6 +966,8 @@ def cmd_create(number):
     JOBS.mkdir(parents=True, exist_ok=True)
     numbers = [int(p.name.split("-")[0]) for p in JOBS.iterdir() if p.name[:3].isdigit()]
     job_id = f"{max(numbers, default=0) + 1:03d}-{slugify(issue['title'])}"
+    fixes = int(issue["fixes"]) if str(issue.get("fixes") or "").isdigit() else None
+    fixes_job = next((j["id"] for j in all_jobs() if fixes and j["issue"] == fixes), None)
     job = {
         "id": job_id, "issue": issue["id"], "title": issue["title"], "issue_url": None,
         "pr": None, "pr_url": None, "author": issue.get("author"),
@@ -820,6 +979,7 @@ def cmd_create(number):
         "tokens": {"in": 0, "out": 0, "total": 0, "calls": 0},
         "by_model": {}, "by_agent": {}, "tests": None, "paths": [],
         "stalled": None, "needs_reconcile": False,
+        "qa": None, "fixes": fixes, "fixes_job": fixes_job,
         "started": now(), "stage_since": now(), "ended": None,
     }
     job_dir(job_id).mkdir()
@@ -844,11 +1004,11 @@ def cmd_queue():
     # A job is done once its PR is merged on GitHub, which also closes the issue.
     by_hand = []
     for j in jobs.values():
-        if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
+        if j["stage"] not in TERMINAL and not j.get("qa") and j["pr"] and pr_state(j) == "MERGED":
             # `merging` means this factory ran the merge, and gated it on the way.
             if j["stage"] != "merging":
                 by_hand.append(j["pr"])
-            save(advance(sync(j), "merged"))
+            save(advance(sync(j), "qa"))
     if by_hand:
         run(["git", "fetch", "origin", BASE], check=False)
         ok, tail = base_is_green()
@@ -864,7 +1024,8 @@ def cmd_queue():
     queued = [i for i in all_issues if i["status"] == STATUS["queue"]]
     open_numbers = {i["id"] for i in all_issues
                     if i["status"] not in {STATUS["merged"], STATUS["rejected"]}}
-    waiting = [i for i in all_issues if i["status"] in {STATUS["needs_info"], STATUS["needs_human"]}]
+    waiting = [i for i in all_issues
+               if i["status"] in {STATUS["needs_info"], STATUS["needs_human"], STATUS["qa_failed"]}]
     queued = queued + [i for i in waiting if i["id"] in jobs]
     running_rows, replied_rows, new_rows, other_rows = [], [], [], []
     for issue in sorted(queued, key=lambda i: i["id"]):
@@ -877,9 +1038,15 @@ def cmd_queue():
                 replied_rows.append(("resume", n, j["id"], j["stage"], "author replied"))
             else:
                 other_rows.append(("wait", n, j["id"], j["stage"], "waiting for the author"))
+        elif j["stage"] == "needs-human" and j.get("qa"):
+            other_rows.append(("wait", n, j["id"], j["stage"],
+                               f"QA blocked: fix it, then `job advance {j['id']} qa`, or `job pass {j['id']}`"))
         elif j["stage"] == "needs-human":
             other_rows.append(("wait", n, j["id"], j["stage"], f"merge PR #{j['pr']}, or give feedback"
                                if j["pr"] else "give feedback"))
+        elif j["stage"] == "qa-failed":
+            other_rows.append(("wait", n, j["id"], j["stage"],
+                               f"QA failed; waiting on the fix, issue #{j['qa'].get('fix_issue')}"))
         elif j["stage"] == "rejected":
             other_rows.append(("skip", n, j["id"], j["stage"], f"rejected; delete factory/jobs/{j['id']} to retry"))
         elif j["stage"] == "merged":
@@ -914,33 +1081,51 @@ def commit_trail(job):
     """Commit the job's agent logs and prompts to its branch as factory-logs/<id>/.
 
     It runs after the merge gate, so it reaches the base branch with the job's
-    own merge and nothing else. factory/bin/trail renders the folder with every
-    secret scrubbed, and its `check` is a second look: if it still finds one,
-    the folder is deleted and nothing is committed. The trail is best effort; a
-    failure here never holds up the merge.
+    own merge and nothing else. QA runs after a job has merged, so its calls ride
+    along with the next job's merge: every earlier job whose folder is already
+    on the base branch is re-rendered here too.
+
+    factory/bin/trail renders each folder with every secret scrubbed, and its
+    `check` is a second look: a folder it still finds one in is put back as the
+    base branch had it, so nothing unchecked is committed. The trail is best
+    effort; a failure here never holds up the merge.
     """
     logs = CONFIG.get("logs", {})
-    if not logs.get("commit", True) or not Path(job["worktree"]).is_dir():
+    work = Path(job["worktree"])
+    if not logs.get("commit", True) or not work.is_dir():
         return False
-    rel = f"{logs.get('dir', 'factory-logs')}/{job['id']}"
-    folder = Path(job["worktree"]) / rel
+    root = logs.get("dir", "factory-logs")
+    ids = [job["id"]]
+    for path in sorted(JOBS.iterdir()) if JOBS.exists() else []:
+        # Read without the job lock: another job's file is only looked at here.
+        if path.name != job["id"] and (work / root / path.name).is_dir() and (path / "job.json").exists():
+            other = json.loads((path / "job.json").read_text())
+            if other.get("stage") in QA_STAGES | TERMINAL:
+                ids.append(path.name)
     trail = str(BIN / "trail")
     try:
-        run([trail, "write", job["id"]])
-        check = run([trail, "check", str(folder)], check=False)
-        if check.returncode != 0:
-            shutil.rmtree(folder, ignore_errors=True)
-            print(f"job: {job['id']}: not committing {rel}, the secret check failed:\n"
-                  + check.stdout.strip(), file=sys.stderr)
+        committed = []
+        for jid in ids:
+            rel = f"{root}/{jid}"
+            res = run([trail, "write", jid, "--out", str(work)], check=False)
+            check = run([trail, "check", str(work / rel)], check=False) if res.returncode == 0 else res
+            if check.returncode != 0:
+                git(job, "checkout", "--", rel, check=False)
+                git(job, "clean", "-fdq", "--", rel, check=False)
+                print(f"job: {job['id']}: not committing {rel}:\n"
+                      + (check.stdout or check.stderr).strip(), file=sys.stderr)
+                continue
+            committed.append(rel)
+        if not committed:
             return False
-        git(job, "add", "--", rel)
-        if git(job, "diff", "--cached", "--quiet", "--", rel, check=False).returncode == 0:
+        git(job, "add", "--", *committed)
+        if git(job, "diff", "--cached", "--quiet", "--", *committed, check=False).returncode == 0:
             return False                             # nothing new since the last commit
         git(job, "commit", "--quiet", "--no-verify", "-m",
-            f"factory: agent logs for {job['id']}", "--", rel)
+            f"factory: agent logs for {job['id']}", "--", *committed)
         return True
     except Refused as e:
-        print(f"job: {job['id']}: could not commit {rel}: {e}", file=sys.stderr)
+        print(f"job: {job['id']}: could not commit {root}/: {e}", file=sys.stderr)
         return False
 
 
@@ -951,8 +1136,8 @@ def cmd_merge(job):
     if job["stage"] != "merging":
         die(f"{job['id']} is in {job['stage']}, not approve or merging")
     if job["pr"] and pr_state(job) == "MERGED":
-        save(advance(sync(job), "merged"))
-        print(f"{job['id']}: merged PR #{job['pr']}")
+        save(advance(sync(job), "qa"))
+        print(f"{job['id']}: merged PR #{job['pr']} → qa")
         return
 
     def fail(why):
@@ -979,13 +1164,59 @@ def cmd_merge(job):
         return fail(f"The merge failed:\n\n```\n{e}\n```")
     # GitHub may already have deleted the branch on merge.
     run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+    save(advance(sync(job), "qa"))
+    print(f"{job['id']}: merged PR #{job['pr']} → qa")
+
+
+def cmd_qa(job):
+    """Check out what is on the base branch now, for the QA agent.
+
+    Every attempt gets a fresh detached worktree at origin/<base>, so QA sees
+    this job's change together with everything merged before it. A report from
+    an earlier attempt is kept as qa-<k>.md and qa-<k>/.
+    """
+    if job["stage"] != "qa":
+        die(f"{job['id']} is in {job['stage']}, not qa")
+    d = job_dir(job["id"])
+    if (d / "qa.md").exists() or (d / "qa").exists():
+        k = job["qa"]["attempts"]
+        if (d / "qa.md").exists():
+            (d / "qa.md").rename(d / f"qa-{k}.md")
+        if (d / "qa").exists():
+            (d / "qa").rename(d / f"qa-{k}")
+    (d / "qa").mkdir()
+    run(["git", "fetch", "origin", BASE])
+    wt = job["qa"]["worktree"]
+    remove_worktree(wt)
+    run(["git", "worktree", "add", "--detach", wt, f"origin/{BASE}"])
+    commit = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+    job["qa"].update(attempts=job["qa"]["attempts"] + 1, commit=commit, result="pending")
+    job["stage_since"] = now()          # the QA deadline counts from this attempt
+    save(sync(job))
+    print(f"{job['id']}: QA attempt {job['qa']['attempts']} on {BASE} at {commit[:12]} in {wt}")
+
+
+def cmd_pass(job, text):
+    """A person overrules QA: a false failure, or a check the machine cannot run."""
+    if not (job.get("qa") and job["stage"] in {"qa-failed", "needs-human"}):
+        die(f"{job['id']} is in {job['stage']}; only a job that failed QA, or whose QA was "
+            f"blocked, can be passed by hand")
+    if not text.strip():
+        die("no reason on stdin")
+    (job_dir(job["id"]) / "qa-override.md").write_text(
+        f"QA: PASS\n\nPassed by hand by @{operator()} while the job was {job['stage']}.\n\n{text.strip()}\n")
+    fix = job["qa"].get("fix_issue")
     save(advance(sync(job), "merged"))
-    print(f"{job['id']}: merged PR #{job['pr']}")
+    print(f"{job['id']}: merged (QA passed by hand)"
+          + (f"; issue #{fix}, the QA fix, is still in the queue" if fix else ""))
 
 
 def cmd_feedback(job, text):
     if job["stage"] != "needs-human":
         die(f"{job['id']} is in {job['stage']}, not needs-human")
+    if job.get("qa"):
+        die(f"{job['id']}'s PR is merged and QA was blocked: `job advance {job['id']} qa` runs "
+            f"QA again, `job pass {job['id']}` passes it by hand")
     if not text.strip():
         die("no feedback on stdin")
     d = job_dir(job["id"])
@@ -1096,6 +1327,10 @@ def main(argv):
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
         elif cmd == "merge" and len(args) == 1:
             cmd_merge(resolve(args[0]))
+        elif cmd == "qa" and len(args) == 1:
+            cmd_qa(sync(resolve(args[0])))
+        elif cmd == "pass" and len(args) == 1:
+            cmd_pass(resolve(args[0]), sys.stdin.read())
         elif cmd == "feedback" and len(args) == 1:
             cmd_feedback(resolve(args[0]), sys.stdin.read())
         elif cmd == "reject" and len(args) == 1:

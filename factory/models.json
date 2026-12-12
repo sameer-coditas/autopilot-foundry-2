@@ -71,6 +71,13 @@
       "steps": 12,
       "temperature": 0.2,
       "why": "Final judgment, and a different family from the builder."
+    },
+    "qa": {
+      "primary": "deepseek-v4.1-flash-free",
+      "fallback": "hy4-flash-free",
+      "steps": 40,
+      "temperature": 0.1,
+      "why": "Runs the merged base branch and checks every acceptance criterion in a real browser. Installing, starting a server, scripting Playwright and writing a reproducible bug report is a long loop, so it gets the most steps."
     }
   },
   "routing": {
@@ -315,6 +322,14 @@
           "temperature": 0.1,
           "replaces": "\u2014",
           "why": "Only runs when two or more lenses disagree. Reading reviews and ruling between them is short work, so a mid-tier model is enough; it must differ in family from the reviewers it is judging."
+        },
+        "qa": {
+          "primary": "moonshotai/kimi-k2.7-code",
+          "fallback": "z-ai/glm-5.4",
+          "steps": 40,
+          "temperature": 0.1,
+          "replaces": "\u2014",
+          "why": "A tool-use specialist: QA is shell and browser scripting, not judgment over prose."
         }
       },
       "routing": {

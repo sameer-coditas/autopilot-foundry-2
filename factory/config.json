@@ -6,10 +6,22 @@
   "merge_method": "merge",
   "issues_file": "factory/issues.md",
   "commit_queue": true,
+  "github_issues": {
+    "_comment": "A second intake: GitHub issues carrying `label` are imported into issues_file as queued work, and what the factory decides is mirrored back as a label, a comment and a close. `label` is the trust boundary — applying one needs triage access on the repo, the same guarantee committing to issues.md gives. enabled: false leaves the factory file-only. repo: \"\" means this checkout's origin.",
+    "enabled": false,
+    "repo": "",
+    "label": "factory",
+    "max_import": 20,
+    "import_closed": false,
+    "mirror": true,
+    "close_on_done": true,
+    "on_close": "warn"
+  },
   "statuses": {
     "queue": "queued",
     "needs_info": "needs-info",
     "needs_human": "needs-human",
+    "qa_failed": "qa-failed",
     "merged": "done",
     "rejected": "rejected"
   },
@@ -44,7 +56,8 @@
     "gate": 15,
     "review": 90,
     "approve": 40,
-    "merging": 15
+    "merging": 15,
+    "qa": 30
   },
   "budget": {
     "_comment": "Ceilings across the whole queue, not one run. 0 means unlimited. At `halt_at_pct` the factory stops starting work and reports; past 100% `bin/agent` refuses to call a model at all.",
@@ -52,6 +65,10 @@
     "max_tokens": 0,
     "max_minutes": 0,
     "halt_at_pct": 80
+  },
+  "playwright": {
+    "_comment": "factory/bin/pw installs this exact version into .factory-runtime/playwright on first use; the QA agent drives the app with it.",
+    "version": "1.58.2"
   },
   "logs": {
     "_comment": "The trail the judges read. When a job merges, `job merge` commits factory-logs/<job-id>/ to its branch: every agent call's prompt, last reply, model and tokens, and the files the agents wrote, all passed through factory/bin/trail's secret scrub and check. Only jobs are logged, never installing or setting up the factory. commit false turns it off.",

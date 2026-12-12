@@ -25,6 +25,10 @@ mindmap
       bin/issues
         list, view, render
         set, comment, replied
+      bin/github
+        labelled GitHub issues in
+        status, comments, close back out
+        label is the same trust boundary
     Agents
       intake
         ACCEPT or NEEDS-INFO or REJECT
@@ -156,7 +160,12 @@ factory/issues.md
     │    bin/job merge 007                                                             │
     │      sync with origin/main → gate again → gh pr merge                            │
     │            ▼                                                                     │
-    │      status: done                                                       ■ merged │
+    │    bin/job qa 007  → fresh worktree on origin/main                               │
+    │    bin/agent qa 007 → runs the app, Playwright per criterion, screenshots + logs │
+    │      PASS ──► status: done                                              ■ merged │
+    │      FAIL ──► status: qa-failed · new queued issue "Fix: …" (fixes: n)           │
+    │               └─ that fix's QA PASS also moves this issue to done                │
+    │      BLOCKED ─► status: needs-human · `job advance 007 qa` or `job pass 007`     │
     └──────────────────────────────────────────────────────────────────────────────────┘
              at most max_rounds rounds; human feedback buys a fresh budget
 
@@ -178,6 +187,7 @@ factory/issues.md
 | Did it touch a protected path | `bin/gate` (script) | `round-N/checks.md` | no |
 | Is the code good | reviewers (models) | `round-N/review-*.md` | — |
 | Does it merge without a human | approver (model) | `decision.md` | — |
+| Does the merged base branch meet the spec | qa (model) | `qa.md`, `qa/` | no, `bin/job` checks the commit it tested |
 | Is the state change legal | `bin/job` (script) | `job.json` | no, it refuses |
 | Which model runs an agent | `models.json` (config) | — | no, prompts carry no model |
 

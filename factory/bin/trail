@@ -9,7 +9,7 @@ Usage:
   trail scrub                          stdin to stdout with secrets redacted
 
 Only the work on the problem is logged: the agent calls a job makes, from
-intake to the approver, and the files those agents wrote. Installing the
+intake to QA, and the files those agents wrote. Installing the
 factory, its preflight, selftest and the planner's bootstrap run have no job,
 so they never reach factory-logs/.
 
@@ -176,11 +176,12 @@ def capped(text):
 
 
 # The files agents write for a job: their outputs are as much of the trail as
-# the prompts. Raw command logs (*.log) stay out: they are long and are where a
-# stray environment dump would land.
+# the prompts. Raw command logs (*.log) and QA's screenshots (qa/) stay out:
+# they are long or binary, and a log is where a stray environment dump lands.
 OUTPUTS = ["issue.md", "intake*.md", "spec.md", "build.md", "decision.md",
            "feedback-*.md", "rejection.md", "round-*/review-*.md",
-           "round-*/findings.md", "round-*/checks.md", "round-*/merge-checks.md"]
+           "round-*/findings.md", "round-*/checks.md", "round-*/merge-checks.md",
+           "qa.md", "qa-*.md", "qa-override.md"]
 
 
 def summary(job, rows):

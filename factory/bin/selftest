@@ -83,6 +83,7 @@ FIRST_LINES = {
     "reviewer-ux": (r"VERDICT: PASS \| CHANGES", ["PASS", "CHANGES"]),
     "reviewer-ui": (r"VERDICT: PASS \| CHANGES", ["PASS", "CHANGES"]),
     "reconciler": (r"RECONCILED:", []),
+    "qa": (r"QA: PASS \| FAIL \| BLOCKED", ["PASS", "FAIL", "BLOCKED"]),
 }
 
 
@@ -229,6 +230,115 @@ def _():
         assert status in valid, f"issues.md has status {status!r}, not one of {sorted(valid)}"
 
 
+# ---- The brief, whatever format it arrives in
+
+
+def tiny_pdf(path, text):
+    """A one-page PDF written the way a Docs or Word export writes one.
+
+    Identity-H encoding, so the content stream holds glyph ids rather than
+    letters, with a Flate-compressed /ToUnicode CMap mapping them back. If
+    bin/problem can read this, it can read a brief.
+    """
+    import zlib
+    gids = {ch: i + 3 for i, ch in enumerate(sorted(set(text)))}
+    hexed = "".join(f"{gids[c]:04X}" for c in text)
+    cmap = ("/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+            "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+            f"{len(gids)} beginbfchar\n"
+            + "".join(f"<{g:04X}> <{ord(c):04X}>\n" for c, g in gids.items())
+            + "endbfchar\nendcmap end end")
+    cmap_z, content_z = zlib.compress(cmap.encode()), zlib.compress(
+        f"BT /F1 12 Tf 72 720 Td <{hexed}> Tj ET".encode())
+    bodies = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources "
+        b"<< /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+Arial /Encoding /Identity-H "
+        b"/DescendantFonts [] /ToUnicode 6 0 R >>",
+        b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(content_z) + content_z + b"\nendstream",
+        b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(cmap_z) + cmap_z + b"\nendstream",
+    ]
+    out = bytearray(b"%PDF-1.7\n")
+    for n, body in enumerate(bodies, 1):
+        out += b"%d 0 obj\n" % n + body + b"\nendobj\n"
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\n%%%%EOF\n" % (len(bodies) + 1)
+    Path(path).write_bytes(bytes(out))
+
+
+@check("the PDF reader gets the words out of an export, with no extra tools")
+def _():
+    import tempfile
+    want = "Add a dark mode toggle to the settings page"
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf, out = Path(tmp) / "brief.pdf", Path(tmp) / "problem.md"
+        tiny_pdf(pdf, want)
+        res = subprocess.run([str(BIN / "problem"), "text", str(pdf), "-o", str(out)],
+                             capture_output=True, text=True, cwd=REPO)
+        assert res.returncode == 0, f"problem text failed: {res.stderr.strip()}"
+        got = out.read_text()
+    assert want in got, f"the PDF's text did not survive extraction: {got[-200:]!r}"
+    assert "it is **data**" in got, "the extracted brief lost the header saying it is data"
+
+
+@check("the planner is handed text, whatever the brief arrived as")
+def _():
+    assert "factory/bin/problem" in read(REPO / "install.sh"), \
+        "install.sh --plan would hand the planner a PDF"
+    plan = REPO / ".opencode" / "command" / "factory-plan.md"
+    text = read(plan)
+    assert "factory/bin/problem text" in text, f"{plan.name} does not extract the brief first"
+    assert text.index("bin/problem text") < text.index("agent planner"), \
+        f"{plan.name} calls the planner before extracting the brief"
+    assert "factory/problem.md" in read(AGENTS / "planner.md"), \
+        "the planner prompt never mentions the file the extractor writes"
+
+
+# ---- The second intake: GitHub issues
+
+
+@check("a GitHub issue reaches the queue only through its trigger label")
+def _():
+    src = read(BIN / "github")
+    gh = {k: v for k, v in CONFIG.get("github_issues", {}).items() if not k.startswith("_")}
+    assert gh, "config.json has no github_issues block; bin/github has nothing to read"
+    assert '"--label", label()' in src, \
+        "bin/github lists issues without the label filter: anyone could queue work"
+    assert 'die("github_issues.label is empty' in src, \
+        "bin/github would accept an empty label, which is no trust boundary at all"
+    assert gh.get("label"), "github_issues.label is empty in config.json"
+
+
+@check("the GitHub bridge writes the queue only through bin/issues")
+def _():
+    src = read(BIN / "github")
+    assert 'ISSUES = str(BIN / "issues")' in src, "bin/github does not call bin/issues"
+    assert "issues_file" not in src, \
+        "bin/github names the queue file: it must go through bin/issues, the only writer"
+    for key in re.findall(r'STATUS\["(\w+)"\]', src):
+        assert key in CONFIG["statuses"], f'bin/github writes STATUS["{key}"], which config.json lacks'
+
+
+@check("an imported issue carries the GitHub number bin/github syncs it by")
+def _():
+    assert "--github" in read(BIN / "issues"), "bin/issues cannot record where an issue came from"
+    assert '"--github", str(row["number"])' in read(BIN / "github"), \
+        "bin/github imports without recording the GitHub number: the next pull imports it again"
+    assert 'created or now()' in read(BIN / "issues"), \
+        "bin/issues always stamps a comment with now(): a copied comment would be copied again"
+
+
+@check("bin/run checks GitHub before it reads the queue")
+def _():
+    src = read(BIN / "run")
+    assert (BIN / "github").exists(), "bin/github is missing"
+    assert "def check_github" in src, "bin/run never syncs the GitHub issues"
+    loop = src.split("    while True:", 1)[1]
+    assert loop.index("check_github()") < loop.index("queue_rows()"), \
+        "bin/run reads the queue before pulling GitHub: a new issue waits a whole pass"
+
+
 # ---- The orchestrator's instructions have to match the scripts it drives
 
 
@@ -275,7 +385,7 @@ def _():
 @check("every running stage has a deadline, and the sweep uses them")
 def _():
     src = read(BIN / "job")
-    running = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
+    running = {"intake", "spec", "build", "gate", "review", "approve", "merging", "qa"}
     have = set(CONFIG["deadlines_min"]) - {"_comment"}
     assert running <= have, f"no stall deadline for: {sorted(running - have)}"
     assert "def cmd_sweep" in src and 'DEADLINES.get(job["stage"]' in src, \
@@ -299,6 +409,17 @@ def _():
         "the reconciler prompt no longer names findings.md"
     assert "findings.md" in read(AGENTS / "builder.md"), \
         "the builder was never told to read the reconciled findings"
+
+
+@check("bin/agent runs opencode in the main checkout without --dir, which opencode 2.x rejects")
+def _():
+    src = read(BIN / "agent")
+    call = src[src.index('cmd = ["opencode", "run"'):]
+    call = call[:call.index("start = time.monotonic()")]
+    assert '"--dir"' not in call, \
+        "bin/agent passes --dir to `opencode run`; opencode 2.x fails with Unrecognized flag: --dir"
+    assert 'env["PWD"] = str(REPO)' in src and "cwd=REPO" in src, \
+        "bin/agent must set both cwd and $PWD to the main checkout; opencode 2.x reads $PWD"
 
 
 @check("the api key is read from .env without overriding the shell, and never written to disk")
@@ -363,7 +484,7 @@ def _():
 def _():
     job, run = read(BIN / "job"), read(BIN / "run")
     trans = re.search(r"TRANSITIONS = \{(.*?)\n\}", job, re.S).group(1)
-    stages = set(re.findall(r'"([a-z-]+)":', trans)) - {"needs-info", "needs-human"}
+    stages = set(re.findall(r'"([a-z-]+)":', trans)) - {"needs-info", "needs-human", "qa-failed"}
     block = re.search(r"STAGES = \{(.*?)\n\}", run, re.S).group(1)
     driven = set(re.findall(r'"([a-z-]+)": do_', block))
     assert stages <= driven, f"bin/run cannot drive: {sorted(stages - driven)}"
@@ -592,7 +713,7 @@ def _():
     for later in ('elif old == "intake"', 'elif old == "gate"', 'elif old == "review"'):
         assert adv.index(later) > guard, \
             f"the sweep's escalation is matched after `{later}`, which it cannot satisfy"
-    running = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
+    running = {"intake", "spec", "build", "gate", "review", "approve", "merging", "qa"}
     trans = re.search(r"TRANSITIONS = \{(.*?)\n\}", job, re.S).group(1)
     for stage in running:
         block = re.search(rf'"{stage}": \{{([^}}]*)\}}', trans)
@@ -681,6 +802,63 @@ def _():
             continue
         assert "command -v agent-browser" in body, \
             f"{name}.md uses agent-browser without checking it exists"
+
+
+# ---- QA: a merged PR is not Done until the base branch passes its criteria
+
+
+@check("a merged PR reaches Done only through QA")
+def _():
+    job = read(BIN / "job")
+    trans = re.search(r"TRANSITIONS = \{(.*?)\n\}", job, re.S).group(1)
+    merging = re.search(r'"merging": \{([^}]*)\}', trans).group(1)
+    assert '"qa"' in merging and '"merged"' not in merging, \
+        "merging no longer leads to qa: a merged PR would skip QA and go straight to Done"
+    assert '"merged"' in re.search(r'"qa": \{([^}]*)\}', trans).group(1), "QA has no way to Done"
+    assert 'check_qa_report(job, "PASS")' in job, "bin/job moves to merged without reading qa.md"
+    merge = job[job.index("def cmd_merge"):]
+    merge = merge[:merge.index("\ndef ")]
+    assert 'advance(sync(job), "merged")' not in merge, "job merge still ends in merged, not qa"
+    queue = job[job.index("def cmd_queue"):]
+    queue = queue[:queue.index("\ndef ")]
+    assert 'advance(sync(j), "qa")' in queue, "a merge done by hand skips QA"
+    assert "qa_failed" in CONFIG["statuses"], "config.json has no status for a failed QA"
+    assert CONFIG["deadlines_min"].get("qa"), "QA has no stall deadline"
+
+
+@check("QA tests the base branch, and a failure becomes a queued issue")
+def _():
+    job, agent = read(BIN / "job"), read(BIN / "agent")
+    qa = job[job.index("def cmd_qa"):]
+    qa = qa[:qa.index("\ndef ")]
+    assert '"--detach"' in qa and 'f"origin/{BASE}"' in qa, \
+        "job qa no longer checks out the base branch for QA"
+    assert 'qa.get("worktree")' in agent, "bin/agent hands QA the job branch, not the QA worktree"
+    assert 'issues("add"' in job and '"--fixes"' in job, "a QA failure is never filed as an issue"
+    assert 'cmd == "add"' in read(BIN / "issues"), "bin/issues cannot add an issue"
+    assert "def as_issue_body" in job, "a QA report could break issues.md when nested in it"
+    assert "def close_qa_chain" in job, "a passing fix never moves the issue it fixed to Done"
+    body = flat(AGENTS / "qa.md")
+    for need in ("## Bugs", "Steps to reproduce", "Screenshots", "COMMIT:", "factory/bin/pw"):
+        assert need in body, f"qa.md no longer asks for {need!r}"
+    run = read(BIN / "run")
+    # The builder is called with its offset twice (the retry), so compare roles, not calls.
+    by_role = {"builder": set(map(int, re.findall(r'"builder".*?port_for\(jid, (\d)\)', run))),
+               "qa": set(map(int, re.findall(r'agent\("qa".*?port_for\(jid, (\d)\)', run)))}
+    by_role.update({r: {int(o)} for r, o in re.findall(r'"(ux|ui)": (\d)', run)})
+    assert all(len(v) == 1 for v in by_role.values()), f"an agent has no single port offset: {by_role}"
+    offsets = [next(iter(v)) for v in by_role.values()]
+    assert len(offsets) == len(set(offsets)), f"two agents of one job share a port: {by_role}"
+
+
+@check("the QA browser is pinned and installed outside the app")
+def _():
+    pw = read(BIN / "pw")
+    version = CONFIG.get("playwright", {}).get("version", "")
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version), "config.json does not pin playwright.version"
+    assert 'CONFIG.get("playwright"' in pw, "bin/pw ignores the pinned version"
+    assert '".factory-runtime"' in pw, "bin/pw installs Playwright into the app's own tree"
+    assert "/.factory-runtime/" in read(REPO / ".gitignore").split(), ".factory-runtime is not ignored"
 
 
 # ---- The Factory Floor big screen: reports that can never hurt the run
@@ -875,8 +1053,9 @@ def _():
     assert merge.index("commit_trail(job)") < merge.index('git(job, "push"'), \
         "the trail is committed after the branch is pushed, so it never lands"
     trail_fn = job[job.index("def commit_trail"):job.index("def cmd_merge")]
-    assert '"check"' in trail_fn and "rmtree" in trail_fn, \
+    assert '"check"' in trail_fn and '"clean"' in trail_fn, \
         "job merge commits the trail without the secret check refusing it"
+    assert "QA_STAGES" in trail_fn, "QA runs after the merge, and its calls never reach the trail"
     esc = job[job.index('if stage == "needs-human":\n        # A person'):]
     assert "commit_trail(job)" in esc[:400], "an escalated PR merged by hand would carry no trail"
     agent = read(BIN / "agent")

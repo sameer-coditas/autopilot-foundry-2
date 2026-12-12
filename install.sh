@@ -9,7 +9,8 @@
 #
 # Options (after `| bash -s --`, or directly when running the file):
 #   --plan            also run the planner: problem statement -> factory/issues.md
-#   --problem <path>  which file is the problem statement (default: auto-detect)
+#   --problem <path>  which file is the problem statement, .pdf or text
+#                     (default: auto-detect, including a PDF in the repo root)
 #
 # From a local checkout of the factory instead of the network:
 #   FACTORY_SRC=/path/to/autopilot-foundry-2 bash install.sh
@@ -37,8 +38,10 @@ FILES=(
   factory/agents/builder.md factory/agents/reviewer-code.md
   factory/agents/reviewer-security.md factory/agents/reviewer-ux.md
   factory/agents/reviewer-ui.md factory/agents/reconciler.md factory/agents/approver.md
+  factory/agents/qa.md
   factory/bin/agent factory/bin/detect factory/bin/gate factory/bin/issues
-  factory/bin/job factory/bin/route factory/bin/run factory/bin/selftest factory/bin/floor
+  factory/bin/github factory/bin/job factory/bin/problem factory/bin/pw
+  factory/bin/route factory/bin/run factory/bin/selftest factory/bin/floor
   factory/bin/trail
   factory/config.json factory/models.json factory/checks.sh
   factory/dashboard.html factory/issues.md
@@ -112,6 +115,14 @@ fi
 if [ -f package.json ] && ! command -v agent-browser >/dev/null 2>&1; then
   say "note agent-browser is not installed, so the ux and ui reviewers will read the"
   say "      code instead of looking at pages. Install it with: npm i -g agent-browser"
+fi
+
+# QA drives the merged app with Playwright, which factory/bin/pw installs into
+# .factory-runtime/ on first use. That first install needs npm and the network.
+if [ -f package.json ] && command -v npm >/dev/null 2>&1; then
+  say "ok   QA will install Playwright on its first run (factory/bin/pw check to do it now)"
+elif [ -f package.json ]; then
+  say "note npm is missing, so QA cannot drive a browser and will report BLOCKED"
 fi
 
 for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
@@ -232,11 +243,13 @@ echo
 echo "[5/6] the queue"
 if [ "$DO_PLAN" -eq 1 ]; then
   if [ -z "$PROBLEM" ]; then
-    for c in PROBLEM.md PROBLEM_STATEMENT.md CHALLENGE.md TASK.md REQUIREMENTS.md README.md; do
-      [ -f "$c" ] && { PROBLEM="$c"; break; }
-    done
+    PROBLEM="$(factory/bin/problem find 2>/dev/null || true)"
   fi
   [ -n "$PROBLEM" ] || die "no problem statement found; pass --problem <path>"
+  # A PDF is extracted to factory/problem.md first: the planner's model reads
+  # text, and doing it here means no model is paid to guess at a binary.
+  PROBLEM="$(factory/bin/problem text "$PROBLEM")" \
+    || die "could not read $PROBLEM; convert it by hand into PROBLEM.md"
   say "planning from $PROBLEM (a model call; this takes a few minutes)"
   factory/bin/agent planner bootstrap -- \
     "Repo: $(pwd). Problem statement: $PROBLEM. Author: $(git config user.name 2>/dev/null || echo operator). Date: $(date +%F). Write $(pwd)/factory/issues.md." \

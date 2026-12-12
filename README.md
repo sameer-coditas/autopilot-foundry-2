@@ -4,7 +4,9 @@ A software factory that works through a file. Put an issue in
 `factory/issues.md`, run `/factory run`, and agents on open-weight models decide
 whether it's worth building, write a spec, build it, test it with your own
 checks, review it, and open a pull request that closes the issue. The approver
-merges what it's sure of and hands you the rest.
+merges what it's sure of and hands you the rest. After a merge, QA runs the base
+branch, checks every acceptance criterion in a real browser, and only then marks
+the issue done; what fails comes back as a new issue with screenshots and logs.
 
 Built on the structure of
 [ZazenCodes' software factory v2](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2),
@@ -189,7 +191,9 @@ order as the table on screen, filename from the report title.
 ```
 
 `status` is `queued` (run it), `needs-info` (waiting on the author),
-`needs-human` (waiting on you), `done`, or `rejected`. The factory writes the
+`needs-human` (waiting on you), `qa-failed` (merged, but QA filed a fix),
+`done` (merged and QA passed), or `rejected`. An issue QA files carries
+`fixes: <n>`, the issue whose criteria failed. The factory writes the
 status and its own comments back into this file; you write the issues. Because
 it lives in the repo, adding work takes commit access — that is the trust
 boundary that GitHub's label permissions provided in the reference.
@@ -198,10 +202,77 @@ Issue text never reaches an agent as a prompt. It is quoted into
 `jobs/<id>/issue.md` under a header telling the agent it is data, and only the
 author's and the factory's comments are included.
 
+## When the brief is a PDF
+
+`factory/bin/problem` turns whatever the problem statement arrived as into text
+the planner can read, before any model is called:
+
+```bash
+factory/bin/problem find                 # PROBLEM.md, a .pdf in the root, then README.md
+factory/bin/problem text brief.pdf       # → factory/problem.md, and prints that path
+factory/bin/problem check brief.pdf      # which extractor, and the first lines it got
+factory/bin/agent planner bootstrap -- "Repo: $(pwd). Problem statement: factory/problem.md. ..."
+```
+
+It uses `pdftotext -layout` when poppler is installed, then `pypdf` if it is
+importable, then a built-in reader that needs nothing at all: stdlib `zlib`,
+the PDF text operators, and the `/ToUnicode` tables that a Docs, Word or LaTeX
+export uses to map glyphs back to characters. A file that is already text is
+passed straight through, so running it is never wrong.
+
+It does not do OCR. A scanned PDF has no text in it, and the script says so
+rather than handing the planner an empty brief — OCR it first
+(`ocrmypdf in.pdf out.pdf`) or paste the brief into `PROBLEM.md`.
+
+`install.sh --plan` and `/factory-plan` both run it first, so a PDF in the repo
+root is all the setup there is.
+
+## Change requests from GitHub issues
+
+The queue stays one file; GitHub is a second way into it. Turn it on in
+`factory/config.json`:
+
+```json
+"github_issues": {
+  "enabled": true,
+  "repo": "",
+  "label": "factory",
+  "mirror": true,
+  "close_on_done": true,
+  "on_close": "warn"
+}
+```
+
+`factory/bin/run` then calls `factory/bin/github` before every queue pass, so a
+request filed on GitHub is picked up by the same run that is already working:
+
+```
+GitHub issue, labelled `factory`
+        │  pull   imported as a block in issues.md with `github: <n>`
+        ▼         the author's replies copied in after it
+factory/issues.md ──→ intake → spec → build → gate → review → approve → merge → QA
+        │
+        ▼  push   `factory:<status>` label, the factory's comments,
+GitHub issue        and a close when the issue reaches done or rejected
+```
+
+**The label is the trust boundary.** Anyone on the internet can open an issue;
+applying a label needs triage access on the repo, the same permission that
+committing to `issues.md` needs. An unlabelled issue is never imported, whoever
+opened it, and imported text is quoted as data like any other issue body.
+
+Nothing is stored twice: the mapping is the `github:` field on the local issue,
+a copied comment keeps its GitHub timestamp, and a pushed comment carries a
+hidden marker. Re-running the sync changes nothing. `factory/bin/github check`
+says whether it is configured, logged in and pointed at a repo;
+`factory/bin/github sync --dry-run` prints what it would do. With
+`enabled: false` every command is a no-op and the factory is file-only, exactly
+as before.
+
 ## The loop
 
 ```
-issues.md, status: queued
+issues.md, status: queued  (written by hand, or imported from a labelled GitHub issue)
         │
         ▼
 intake ── NEEDS-INFO → asks the author in issues.md, waits for a reply
@@ -219,7 +290,20 @@ reviewers ─CHANGES───┘  code, + ux & ui on UI changes, + security
         ▼ all PASS
 approver ── APPROVE  → sync with main, gate again, gh pr merge
           └─ ESCALATE → PR ready for you, issue status: needs-human
+        ▼ merged (by the factory, or by you on GitHub)
+qa ── fresh worktree on origin/main, runs the app, checks every criterion
+      with Playwright (factory/bin/pw), screenshots + console and server logs
+   ├─ PASS    → issue status: done
+   ├─ FAIL    → new queued issue "Fix: …" (fixes: n) with steps, screenshots,
+   │            logs; issue status: qa-failed until that fix passes QA
+   └─ BLOCKED → couldn't run the app; issue status: needs-human
 ```
+
+A failed QA never blocks the queue: the job waits without holding a slot, and
+its fix runs through the whole pipeline like any other issue. When the fix's own
+QA passes (it re-checks the original issue's criteria too), both issues move to
+`done`. A false failure can be overruled with
+`factory/bin/job pass <n> <<< "why"`.
 
 One session orchestrates every job, `concurrency` at a time (**3** by default).
 Each job gets its own git worktree and branch. All state lives in
@@ -248,6 +332,7 @@ Agent prompts carry **no model**. Every assignment lives in
 | reviewer-ux | sonnet | `z-ai/glm-4.6` | |
 | reviewer-ui | haiku | `qwen/qwen3-30b-a3b-instruct-2507` | |
 | approver | opus | `qwen/qwen4-max` | final judgment, different family from the builder |
+| qa | — | `moonshotai/kimi-k2.7-code` | shell and browser scripting on the merged base branch |
 
 Every role has a fallback model, tried automatically when the primary errors.
 Prices and ids were verified against the live OpenRouter catalogue on
@@ -327,7 +412,9 @@ The endpoint and the interval are `floor` in `config.json`.
 Every job leaves its trail in the repo it works on. When `job merge` lands a
 job (or when a job escalates with a PR, in case a person merges it by hand), it
 commits `factory-logs/<job-id>/` to the job's branch, so it reaches the base
-branch with the job's own merge:
+branch with the job's own merge. QA runs after a job merges, so its calls
+ride along with the next job's merge, which re-renders the earlier jobs'
+folders too:
 
 ```
 factory-logs/004-dark-mode/
@@ -336,7 +423,7 @@ factory-logs/004-dark-mode/
   calls/NNN-<role>.prompt.md   the prompt each call got
   calls/NNN-<role>.reply.md    its model and last reply
   outputs/             what the agents wrote: intake, spec, build, reviews,
-                       findings, gate results, decision, feedback
+                       findings, gate results, decision, feedback, QA
 ```
 
 Only the work on the problem is logged. Installing the factory, preflight,
@@ -368,12 +455,16 @@ factory/
   checks.sh                       your repo's checks (bin/detect writes this)
   agents/                         one prompt per role; no models in them
                                   (planner, intake, spec-writer, builder,
-                                   4 reviewers, reconciler, approver)
+                                   4 reviewers, reconciler, approver, qa)
   bin/detect                      works out a repo's checks, deterministically
   bin/bootstrap                   one-shot setup (fork, install, detect, plan)
   bin/run                         the orchestrator: drains the queue, no LLM
   bin/issues                      the only writer of issues.md
-  bin/job                         the only writer of job.json; refuses illegal moves; merges
+  bin/problem                     the brief, PDF or not, as text the planner reads
+  bin/github                      GitHub issues in, status and comments back out
+  bin/job                         the only writer of job.json; refuses illegal moves; merges;
+                                  files QA's bugs as issues
+  bin/pw                          pinned Playwright for QA: screenshots, logs, scripts
   bin/agent                       runs one agent on its model; records tokens and cost
   bin/gate                        runs checks.sh in a worktree → round-N/checks.md
   bin/route                       risk + surfaces → the job's reviewers and models
