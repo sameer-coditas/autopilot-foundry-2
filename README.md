@@ -198,10 +198,52 @@ Issue text never reaches an agent as a prompt. It is quoted into
 `jobs/<id>/issue.md` under a header telling the agent it is data, and only the
 author's and the factory's comments are included.
 
+## Change requests from GitHub issues
+
+The queue stays one file; GitHub is a second way into it. Turn it on in
+`factory/config.json`:
+
+```json
+"github_issues": {
+  "enabled": true,
+  "repo": "",
+  "label": "factory",
+  "mirror": true,
+  "close_on_done": true,
+  "on_close": "warn"
+}
+```
+
+`factory/bin/run` then calls `factory/bin/github` before every queue pass, so a
+request filed on GitHub is picked up by the same run that is already working:
+
+```
+GitHub issue, labelled `factory`
+        │  pull   imported as a block in issues.md with `github: <n>`
+        ▼         the author's replies copied in after it
+factory/issues.md ──→ intake → spec → build → gate → review → approve → merge → QA
+        │
+        ▼  push   `factory:<status>` label, the factory's comments,
+GitHub issue        and a close when the issue reaches done or rejected
+```
+
+**The label is the trust boundary.** Anyone on the internet can open an issue;
+applying a label needs triage access on the repo, the same permission that
+committing to `issues.md` needs. An unlabelled issue is never imported, whoever
+opened it, and imported text is quoted as data like any other issue body.
+
+Nothing is stored twice: the mapping is the `github:` field on the local issue,
+a copied comment keeps its GitHub timestamp, and a pushed comment carries a
+hidden marker. Re-running the sync changes nothing. `factory/bin/github check`
+says whether it is configured, logged in and pointed at a repo;
+`factory/bin/github sync --dry-run` prints what it would do. With
+`enabled: false` every command is a no-op and the factory is file-only, exactly
+as before.
+
 ## The loop
 
 ```
-issues.md, status: queued
+issues.md, status: queued  (written by hand, or imported from a labelled GitHub issue)
         │
         ▼
 intake ── NEEDS-INFO → asks the author in issues.md, waits for a reply
@@ -338,6 +380,7 @@ factory/
   bin/bootstrap                   one-shot setup (fork, install, detect, plan)
   bin/run                         the orchestrator: drains the queue, no LLM
   bin/issues                      the only writer of issues.md
+  bin/github                      GitHub issues in, status and comments back out
   bin/job                         the only writer of job.json; refuses illegal moves; merges
   bin/agent                       runs one agent on its model; records tokens and cost
   bin/gate                        runs checks.sh in a worktree → round-N/checks.md

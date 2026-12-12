@@ -6,6 +6,9 @@ Usage:
   run <issue> [--profile <name>]    run one issue now
   run --plan                        print what a run would do, and do nothing
 
+Before each pass it runs factory/bin/github, so a change request filed as a
+GitHub issue reaches the same queue as one written into factory/issues.md.
+
 The pipeline's order is not a judgment call, so no model makes it. This walks
 the same stages factory/bin/job enforces, calls factory/bin/agent for the steps
 that need one, and stops when every job is merged, rejected, or waiting on a
@@ -402,6 +405,25 @@ def floor_finish(beats, rows):
 # ---- The queue -------------------------------------------------------------
 
 
+def check_github(dry=False):
+    """Pull in GitHub issues before reading the queue, and mirror what we decided back.
+
+    The queue is still factory/issues.md; this only keeps it in step with the
+    labelled issues on GitHub. With `github_issues.enabled: false` the script is
+    a no-op, so a file-only factory behaves exactly as before. A GitHub outage
+    must not stop a run, so a failure here is reported and the pass continues.
+    """
+    script = BIN / "github"
+    if not script.exists():
+        return
+    args = [script, "sync"] + (["--dry-run"] if dry else [])
+    ok, out, err = sh(*args)
+    for line in filter(None, (out or "").splitlines()):
+        say(f"github: {line.removeprefix('github: ')}")
+    if not ok:
+        say(f"github: sync failed, running on the local queue — {err or out}")
+
+
 def queue_rows():
     ok, out, err = job_cmd("queue")
     if not ok:
@@ -465,11 +487,13 @@ def main(argv):
     argv = [a for a in argv if a != "--plan"]
 
     if plan:
+        check_github(dry=True)
         for row in queue_rows():
             print("\t".join(row.values()))
         return
 
     if argv and argv[0].isdigit():
+        check_github()
         rows = [r for r in queue_rows() if r["issue"] == argv[0]]
         if not rows:
             print(f"run: issue #{argv[0]} isn't in the queue", file=sys.stderr)
@@ -480,6 +504,7 @@ def main(argv):
         beats = floor_start()
         try:
             start(rows[0])
+            check_github()                 # mirror what just happened back to GitHub
         except BaseException:
             beats[0].set()
             raise
@@ -491,6 +516,7 @@ def main(argv):
     beats = floor_start()
     try:
         while True:
+            check_github()
             rows = queue_rows()
             halts = [r for r in rows if r["action"] == "halt"]
             if halts and not seen_halt:
@@ -515,9 +541,9 @@ def main(argv):
     except BaseException:
         beats[0].set()
         raise
+    check_github()                         # the last pass's verdicts, back to GitHub
     rows = queue_rows()
     floor_finish(beats, rows)
-
     ok, out, _ = job_cmd("summary")
     print()
     print(out)

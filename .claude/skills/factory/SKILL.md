@@ -57,6 +57,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/models.json                     which model runs each agent, and what it costs
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
 <repo>/factory/bin/issues                      the only writer of issues.md
+<repo>/factory/bin/github                      imports labelled GitHub issues into issues.md
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/agent                       runs one agent on its model; records the tokens
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
@@ -185,6 +186,12 @@ agents still running for it.
 
 ## /factory run
 
+0. Run `factory/bin/github sync`. When `github_issues.enabled` is false in
+   `config.json` it prints nothing and does nothing; when it is on, it imports
+   the GitHub issues carrying the trigger label into `issues.md` and mirrors
+   the factory's last verdicts back. It needs the network, so if it fails, say
+   so and carry on with the local queue. Run it again at the end of the run so
+   the GitHub side shows what happened.
 1. Run `factory/bin/job queue`. It reads `factory/issues.md`, sweeps stalled
    jobs and checks the budget before deciding anything. Each line is
    `action  issue  job  stage  note`:

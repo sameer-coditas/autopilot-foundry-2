@@ -229,6 +229,50 @@ def _():
         assert status in valid, f"issues.md has status {status!r}, not one of {sorted(valid)}"
 
 
+# ---- The second intake: GitHub issues
+
+
+@check("a GitHub issue reaches the queue only through its trigger label")
+def _():
+    src = read(BIN / "github")
+    gh = {k: v for k, v in CONFIG.get("github_issues", {}).items() if not k.startswith("_")}
+    assert gh, "config.json has no github_issues block; bin/github has nothing to read"
+    assert '"--label", label()' in src, \
+        "bin/github lists issues without the label filter: anyone could queue work"
+    assert 'die("github_issues.label is empty' in src, \
+        "bin/github would accept an empty label, which is no trust boundary at all"
+    assert gh.get("label"), "github_issues.label is empty in config.json"
+
+
+@check("the GitHub bridge writes the queue only through bin/issues")
+def _():
+    src = read(BIN / "github")
+    assert 'ISSUES = str(BIN / "issues")' in src, "bin/github does not call bin/issues"
+    assert "issues_file" not in src, \
+        "bin/github names the queue file: it must go through bin/issues, the only writer"
+    for key in re.findall(r'STATUS\["(\w+)"\]', src):
+        assert key in CONFIG["statuses"], f'bin/github writes STATUS["{key}"], which config.json lacks'
+
+
+@check("an imported issue carries the GitHub number bin/github syncs it by")
+def _():
+    assert "--github" in read(BIN / "issues"), "bin/issues cannot record where an issue came from"
+    assert '"--github", str(row["number"])' in read(BIN / "github"), \
+        "bin/github imports without recording the GitHub number: the next pull imports it again"
+    assert 'created or now()' in read(BIN / "issues"), \
+        "bin/issues always stamps a comment with now(): a copied comment would be copied again"
+
+
+@check("bin/run checks GitHub before it reads the queue")
+def _():
+    src = read(BIN / "run")
+    assert (BIN / "github").exists(), "bin/github is missing"
+    assert "def check_github" in src, "bin/run never syncs the GitHub issues"
+    loop = src.split("    while True:", 1)[1]
+    assert loop.index("check_github()") < loop.index("queue_rows()"), \
+        "bin/run reads the queue before pulling GitHub: a new issue waits a whole pass"
+
+
 # ---- The orchestrator's instructions have to match the scripts it drives
 
 
