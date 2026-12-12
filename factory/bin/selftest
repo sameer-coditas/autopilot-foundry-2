@@ -137,6 +137,28 @@ def _():
             f"{path.name} has a model in its frontmatter; models belong in models.json"
 
 
+@check("the factory runs with no keys at all, and a key switches it loudly")
+def _():
+    """The default must need no key: a fresh clone has none. A key is allowed to
+    change which models run, but never quietly — that is discovered in a bill."""
+    assert MODELS["provider"]["id"] == "opencode", \
+        "the default provider needs a key; a clone with no .env cannot run"
+    assert "api_key_env" not in MODELS["provider"], \
+        "the default provider wants a key"
+    src = read(BIN / "agent")
+    assert "def default_profile" in src, "no environment can select a profile"
+    for env, prof in (("BUILDATHON_API_KEY", "therix"), ("OPENROUTER_API_KEY", "openrouter")):
+        assert f'"{env}", "{prof}"' in src, f"{env} does not select the {prof} profile"
+        assert prof in MODELS["profiles"], f"bin/agent names a profile {prof!r} models.json lacks"
+    assert "from the environment" in src, \
+        "a profile chosen by the environment is applied silently"
+    therix = MODELS["profiles"]["therix"]["provider"]
+    assert therix.get("api_key_env") == "BUILDATHON_API_KEY", \
+        "the therix profile no longer reads the key that selects it"
+    assert therix.get("fallback_provider") == "opencode", \
+        "a failed therix call has nowhere to fall back to: its endpoint serves one model"
+
+
 @check("every routed model has a price and a family, in its own profile's tables")
 def _():
     def models_of(cfg):

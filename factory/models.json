@@ -4,92 +4,96 @@
     "factory/agents/ carry no model frontmatter at all: an agent says what to do, this",
     "file says who does it. Swap a model here and nothing else changes.",
     "",
-    "The default provider is the buildathon's own hosted model: qwen3-coder-next behind",
-    "an OpenAI-compatible endpoint, keyed with the team token in BUILDATHON_API_KEY",
-    "(put it in .env). Every role, every reviewer and QA run on it, and nothing else:",
-    "there is no fallback model. A 502/503 is retried (`limits`); a call that still",
-    "fails stops its job, and `--profile free` runs the whole set on opencode's free tier.",
+    "The default is opencode's own free tier and needs no key at all, so a fresh",
+    "clone runs. The roles are spread across families on purpose: the reconciler must",
+    "not share a family with the reviewers it rules between, and the approver must not",
+    "share one with the builder whose work it signs off. QA gets a vision model \u2014 it",
+    "reads its own screenshots.",
     "",
-    "Switch to opencode's free tier with `--profile free` (no key), or to",
-    "OpenRouter with `--profile openrouter` (OPENROUTER_API_KEY and a funded account).",
+    "A key in the environment picks a paid set instead, and bin/agent says which one",
+    "it chose on every call: BUILDATHON_API_KEY runs the buildathon's hosted",
+    "qwen3-coder-next at tokens.therixai.com (`--profile therix`), OPENROUTER_API_KEY",
+    "runs `--profile openrouter`. FACTORY_PROFILE names one outright and wins over",
+    "both; `--profile` on the command line wins over everything.",
     "",
     "`steps` caps the agentic loop per call: input tokens are roughly steps x context,",
     "and opencode's own base context is ~11k tokens per step, so these caps are the",
     "single biggest cost control in the factory."
   ],
   "provider": {
-    "id": "buildathon",
-    "name": "Buildathon hosted model (OpenAI-compatible)",
-    "base_url": "https://tokens.therixai.com/v1",
-    "api_key_env": "BUILDATHON_API_KEY",
-    "runner": "opencode",
-    "model_limits": {
-      "context": 131072,
-      "output": 8192
-    }
+    "id": "opencode",
+    "name": "opencode (built-in, free tier)",
+    "runner": "opencode"
   },
   "agents": {
     "planner": {
-      "primary": "qwen3-coder-next",
+      "primary": "deepseek-v4.1-flash-free",
       "steps": 18,
       "temperature": 0.2,
-      "why": "Reads the problem statement and the codebase once, at the very start, and decides how the whole event's work is split. Worth more steps than intake."
+      "why": "Reads the problem statement and the codebase once, at the very start, and decides how the whole event's work is split. Worth more steps than intake.",
+      "fallback": "subq-savant-1.4-free"
     },
     "intake": {
-      "primary": "qwen3-coder-next",
+      "primary": "subq-savant-1.4-free",
       "steps": 12,
       "temperature": 0.2,
-      "why": "The hardest judgment in the factory and one short call per issue."
+      "why": "The hardest judgment in the factory and one short call per issue.",
+      "fallback": "deepseek-v4.1-flash-free"
     },
     "spec-writer": {
-      "primary": "qwen3-coder-next",
+      "primary": "deepseek-v4.1-flash-free",
       "steps": 14,
       "temperature": 0.2,
-      "why": "Reads real code and writes testable acceptance criteria."
+      "why": "Reads real code and writes testable acceptance criteria.",
+      "fallback": "hy4-flash-free"
     },
     "builder": {
-      "primary": "qwen3-coder-next",
+      "primary": "deepseek-v4.1-flash-free",
       "steps": 30,
       "temperature": 0.1,
-      "why": "The only long agentic loop, and the one that resolves a merge conflict when the base has moved. 20 ran out doing both."
+      "why": "The only long agentic loop, and the one that resolves a merge conflict when the base has moved. 20 ran out doing both.",
+      "fallback": "hy4-flash-free"
     },
     "reconciler": {
-      "primary": "qwen3-coder-next",
+      "primary": "muse-ember-1.1-free",
       "steps": 12,
       "temperature": 0.1,
-      "why": "Rules between lenses. Must differ in family from the reviewers it judges."
+      "why": "Rules between lenses. Must differ in family from the reviewers it judges.",
+      "fallback": "flint-v1.1-free"
     },
     "approver": {
-      "primary": "qwen3-coder-next",
+      "primary": "subq-savant-1.4-free",
       "steps": 12,
       "temperature": 0.2,
-      "why": "Final judgment, and a different family from the builder."
+      "why": "Final judgment, and a different family from the builder.",
+      "fallback": "muse-ember-1.1-free"
     },
     "qa": {
-      "primary": "qwen3-coder-next",
+      "primary": "nemotron-3.5-super-vl-free",
       "steps": 40,
       "temperature": 0.1,
-      "why": "Runs the merged base branch and checks every acceptance criterion in a real browser. Installing, starting a server, scripting Playwright and writing a reproducible bug report is a long loop, so it gets the most steps."
+      "why": "Runs the merged base branch and checks every acceptance criterion in a real browser. Installing, starting a server, scripting Playwright and writing a reproducible bug report is a long loop, so it gets the most steps. On the free tier it runs a vision model, so it can read the screenshots it takes rather than infer from the DOM alone.",
+      "fallback": "deepseek-v4.1-flash-free"
     }
   },
   "routing": {
     "low": {
-      "code": "qwen3-coder-next"
+      "code": "iceman-free"
     },
     "medium": {
-      "code": "qwen3-coder-next"
+      "code": "hy4-flash-free"
     },
     "high": {
-      "code": "qwen3-coder-next"
+      "code": "subq-savant-1.4-free"
     }
   },
   "surface_reviewers": {
     "ui": {
-      "ux": "qwen3-coder-next",
-      "ui": "qwen3-coder-next"
+      "ux": "hy4-flash-free",
+      "ui": "nemotron-3.5-super-vl-free"
     },
     "security": {
-      "security": "qwen3-coder-next"
+      "security": "subq-savant-1.4-free"
     }
   },
   "reviewer_steps": {
@@ -99,10 +103,60 @@
     "ui": 16
   },
   "families": {
-    "qwen3-coder-next": "qwen"
+    "deepseek-v4.1-flash-free": "deepseek",
+    "flint-v1.1-free": "flint",
+    "hy4-flash-free": "hy4",
+    "iceman-free": "iceman",
+    "mimo-v2.6-flash-free": "mimo",
+    "muse-ember-1.1-free": "muse",
+    "nemotron-3.5-lightning-free": "nemotron",
+    "nemotron-3.5-super-vl-free": "nemotron",
+    "seaglass-alpha-free": "seaglass",
+    "subq-savant-1.4-free": "savant",
+    "tidepool-alpha-free": "tidepool"
   },
   "prices_usd_per_mtok": {
-    "qwen3-coder-next": {
+    "deepseek-v4.1-flash-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "flint-v1.1-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "hy4-flash-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "iceman-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "mimo-v2.6-flash-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "muse-ember-1.1-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "nemotron-3.5-lightning-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "nemotron-3.5-super-vl-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "seaglass-alpha-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "subq-savant-1.4-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "tidepool-alpha-free": {
       "input": 0.0,
       "output": 0.0
     }
@@ -116,106 +170,76 @@
     ]
   },
   "profiles": {
-    "_comment": "Swap a whole model set with `bin/agent --profile <name>` or `bin/run --profile <name>`. `free` is opencode's built-in free tier and needs no key. `openrouter` needs OPENROUTER_API_KEY and a funded account; a free-tier key fails with HTTP 402 on the first call.",
+    "_comment": "Swap a whole model set with `bin/agent --profile <name>` or `bin/run --profile <name>`, or let the environment choose: BUILDATHON_API_KEY selects `therix`, OPENROUTER_API_KEY selects `openrouter`, FACTORY_PROFILE names one outright. `free` is the default set, kept here so `--profile free` still means something.",
     "free": {
+      "_comment": "The default set; this profile is deliberately empty."
+    },
+    "therix": {
+      "_comment": "The buildathon's hosted qwen3-coder-next. Needs BUILDATHON_API_KEY in .env or the shell; selected automatically when that key is set.",
       "provider": {
-        "id": "opencode",
-        "name": "opencode (built-in, free tier)",
-        "runner": "opencode"
+        "id": "buildathon",
+        "name": "Buildathon hosted model (OpenAI-compatible)",
+        "base_url": "https://tokens.therixai.com/v1",
+        "api_key_env": "BUILDATHON_API_KEY",
+        "runner": "opencode",
+        "model_limits": {
+          "context": 131072,
+          "output": 8192
+        },
+        "fallback_provider": "opencode",
+        "_comment": "When a call fails twice here, the role's fallback runs on opencode's free tier instead. The buildathon endpoint serves one model; the free tier is what is left when it is down."
       },
       "agents": {
         "planner": {
-          "primary": "deepseek-v4.1-flash-free",
-          "fallback": "subq-savant-1.4-free"
+          "primary": "qwen3-coder-next"
         },
         "intake": {
-          "primary": "deepseek-v4.1-flash-free",
-          "fallback": "subq-savant-1.4-free"
+          "primary": "qwen3-coder-next"
         },
         "spec-writer": {
-          "primary": "deepseek-v4.1-flash-free",
-          "fallback": "hy4-flash-free"
+          "primary": "qwen3-coder-next"
         },
         "builder": {
-          "primary": "deepseek-v4.1-flash-free",
-          "fallback": "hy4-flash-free"
+          "primary": "qwen3-coder-next"
         },
         "reconciler": {
-          "primary": "hy4-flash-free",
-          "fallback": "muse-ember-1.1-free"
+          "primary": "qwen3-coder-next"
         },
         "approver": {
-          "primary": "muse-ember-1.1-free",
-          "fallback": "subq-savant-1.4-free"
+          "primary": "qwen3-coder-next"
         },
         "qa": {
-          "primary": "deepseek-v4.1-flash-free",
-          "fallback": "hy4-flash-free"
+          "primary": "qwen3-coder-next"
         }
       },
       "routing": {
         "low": {
-          "code": "iceman-free"
+          "code": "qwen3-coder-next"
         },
         "medium": {
-          "code": "subq-savant-1.4-free"
+          "code": "qwen3-coder-next"
         },
         "high": {
-          "code": "subq-savant-1.4-free"
+          "code": "qwen3-coder-next"
         }
       },
       "surface_reviewers": {
         "ui": {
-          "ux": "hy4-flash-free",
-          "ui": "iceman-free"
+          "ux": "qwen3-coder-next",
+          "ui": "qwen3-coder-next"
         },
         "security": {
-          "security": "subq-savant-1.4-free"
-        }
-      },
-      "prices_usd_per_mtok": {
-        "deepseek-v4.1-flash-free": {
-          "input": 0.0,
-          "output": 0.0
-        },
-        "hy4-flash-free": {
-          "input": 0.0,
-          "output": 0.0
-        },
-        "iceman-free": {
-          "input": 0.0,
-          "output": 0.0
-        },
-        "subq-savant-1.4-free": {
-          "input": 0.0,
-          "output": 0.0
-        },
-        "muse-ember-1.1-free": {
-          "input": 0.0,
-          "output": 0.0
-        },
-        "nemotron-3.5-lightning-free": {
-          "input": 0.0,
-          "output": 0.0
-        },
-        "mimo-v2.6-flash-free": {
-          "input": 0.0,
-          "output": 0.0
-        },
-        "seaglass-alpha-free": {
-          "input": 0.0,
-          "output": 0.0
+          "security": "qwen3-coder-next"
         }
       },
       "families": {
-        "deepseek-v4.1-flash-free": "deepseek",
-        "hy4-flash-free": "tencent",
-        "iceman-free": "iceman",
-        "subq-savant-1.4-free": "subq",
-        "muse-ember-1.1-free": "meta",
-        "nemotron-3.5-lightning-free": "nvidia",
-        "mimo-v2.6-flash-free": "xiaomi",
-        "seaglass-alpha-free": "seaglass"
+        "qwen3-coder-next": "qwen"
+      },
+      "prices_usd_per_mtok": {
+        "qwen3-coder-next": {
+          "input": 0.0,
+          "output": 0.0
+        }
       }
     },
     "openrouter": {
