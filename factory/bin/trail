@@ -204,7 +204,7 @@ def summary(job, rows):
                      f"{r.get('round') or '-'} | {r.get('tokens_in', 0)} | {r.get('tokens_out', 0)} | "
                      f"{r.get('steps', 0)}/{r.get('step_cap', '-')} | "
                      f"{round((r.get('duration_ms') or 0) / 1000)} | {result} |")
-    lines += ["", f"{len(rows)} calls, {tin} tokens in, {tout} tokens out.", ""]
+    lines += ["", f"{len(rows)} call{'' if len(rows) == 1 else 's'}, {tin} tokens in, {tout} tokens out.", ""]
     return "\n".join(lines)
 
 
