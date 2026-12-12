@@ -558,6 +558,26 @@ def _():
         assert ".github/workflows/factory-checks.yml" in sh, "install.sh does not ship the workflow"
 
 
+@check("the sweep can escalate a job stalled in any running stage")
+def _():
+    job = read(BIN / "job")
+    adv = job[job.index("def advance(job, stage):"):]
+    adv = adv[:adv.index("\n# ---- Commands")]
+    # A stalled stage has no evidence to check, so the sweep's escalation must
+    # be matched before any stage-specific branch: `review` demands finished
+    # reviews, `gate` a checks.md, and a stalled job has neither.
+    guard = adv.index('stage == "needs-human" and job.get("stalled")')
+    for later in ('elif old == "intake"', 'elif old == "gate"', 'elif old == "review"'):
+        assert adv.index(later) > guard, \
+            f"the sweep's escalation is matched after `{later}`, which it cannot satisfy"
+    running = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
+    trans = re.search(r"TRANSITIONS = \{(.*?)\n\}", job, re.S).group(1)
+    for stage in running:
+        block = re.search(rf'"{stage}": \{{([^}}]*)\}}', trans)
+        assert block and "needs-human" in block.group(1), \
+            f"a job stalled in `{stage}` has no way out: needs-human is not a legal move from it"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:

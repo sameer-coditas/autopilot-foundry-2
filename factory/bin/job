@@ -650,8 +650,12 @@ def advance(job, stage):
             gh("pr", "close", str(job["pr"]))
             run(["git", "push", "origin", "--delete", job["branch"]], check=False)
 
-    elif stage == "needs-human" and old in {"intake", "spec"}:
-        # Only the sweep gets here: a stage that stalled before the job had a PR.
+    elif stage == "needs-human" and job.get("stalled"):
+        # The sweep. A stalled stage has no evidence to check — that is what
+        # being stalled means — so none of the stage-specific branches below
+        # can run: a job stuck in `review` has no reviews, one stuck in `gate`
+        # has no checks.md. The deadline is the only fact, and `escalate` has
+        # already written why.
         require((d / "decision.md").exists(),
                 f"{job['id']}: {old} → needs-human only happens through `job sweep`")
 
