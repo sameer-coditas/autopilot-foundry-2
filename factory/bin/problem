@@ -39,6 +39,10 @@ FACTORY = REPO / "factory"
 DEFAULT_OUT = FACTORY / "problem.md"
 CANDIDATES = ("PROBLEM", "PROBLEM_STATEMENT", "CHALLENGE", "TASK", "REQUIREMENTS", "BRIEF")
 SUFFIXES = (".pdf", ".md", ".txt", ".markdown")
+# Where a brief lands when it is not in the root. `docs/change-requests.pdf` is
+# the normal place for one, and looking only in the root silently found a README
+# instead — which the planner then planned from.
+DOC_FOLDERS = ("docs", "doc", "documents", ".github")
 # Under this many characters per page, a PDF is scanned images, not text.
 THIN_PAGE = 120
 
@@ -51,23 +55,56 @@ def die(msg):
 # ---- Finding it ------------------------------------------------------------
 
 
-def find():
-    """The problem statement a bare `/factory-plan` should use.
-
-    A named file wins over a stray PDF, and a PDF wins over README.md: someone
-    who dropped a brief in the repo root meant it to be read.
-    """
-    root = REPO
+def named_brief(folder):
     for stem in CANDIDATES:
         for suffix in SUFFIXES:
             for name in (stem + suffix, stem.lower() + suffix):
-                if (root / name).exists():
-                    return root / name
-    pdfs = sorted(p for p in root.glob("*.pdf") if p.is_file())
-    if pdfs:
-        return pdfs[0]
-    if (root / "README.md").exists():
-        return root / "README.md"
+                if (folder / name).exists():
+                    return folder / name
+    return None
+
+
+def pointed_at(path):
+    """The PDF a text file points at, when that is all the text file does.
+
+    A README whose only word on the subject is "the features are described in
+    docs/change-requests.pdf" is a signpost, not a brief. Handing it to the
+    planner costs a whole call and comes back with invented issues, because the
+    model cannot open what the signpost names. Follow the sign instead.
+    """
+    try:
+        text = path.read_text(errors="ignore")
+    except OSError:
+        return None
+    for match in re.finditer(r"[\w./\\-]+\.pdf", text):
+        candidate = REPO / match.group(0).lstrip("./")
+        if candidate.exists() and candidate.is_file():
+            return candidate
+    return None
+
+
+def find():
+    """The problem statement a bare `/factory-plan` should use.
+
+    Looked for where briefs are actually kept: the repo root first, then the
+    folders a document lands in. A named brief beats a stray PDF, both beat an
+    earlier extraction, and all of them beat README.md — which is a fallback,
+    not a brief, and is followed to the PDF it names when it names one.
+    """
+    for folder in (REPO, *(REPO / name for name in DOC_FOLDERS)):
+        if not folder.is_dir():
+            continue
+        named = named_brief(folder)
+        if named:
+            return named
+        pdfs = sorted(p for p in folder.glob("*.pdf") if p.is_file())
+        if pdfs:
+            return pdfs[0]
+    if DEFAULT_OUT.exists():
+        return DEFAULT_OUT                       # an earlier extraction is still a brief
+    readme = REPO / "README.md"
+    if readme.exists():
+        return pointed_at(readme) or readme
     return None
 
 

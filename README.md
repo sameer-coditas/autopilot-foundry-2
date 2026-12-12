@@ -209,11 +209,18 @@ author's and the factory's comments are included.
 the planner can read, before any model is called:
 
 ```bash
-factory/bin/problem find                 # PROBLEM.md, a .pdf in the root, then README.md
+factory/bin/problem find                 # the brief: root, then docs/ — see below
 factory/bin/problem text brief.pdf       # → factory/problem.md, and prints that path
 factory/bin/problem check brief.pdf      # which extractor, and the first lines it got
 factory/bin/agent planner bootstrap -- "Repo: $(pwd). Problem statement: factory/problem.md. ..."
 ```
+
+`find` looks where briefs are actually kept: `PROBLEM.md`, `CHALLENGE.md`,
+`BRIEF.md` and the like, or any `.pdf`, in the repo root and then in `docs/`,
+`doc/`, `documents/` or `.github/`. `README.md` is only a fallback, and when it
+names a PDF that exists (*"the features are described in
+`docs/change-requests.pdf`"*) that PDF is used instead — a signpost handed to
+the planner costs a whole call and comes back with invented issues.
 
 It uses `pdftotext -layout` when poppler is installed, then `pypdf` if it is
 importable, then a built-in reader that needs nothing at all: stdlib `zlib`,
