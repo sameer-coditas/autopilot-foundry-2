@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HEADER = """#!/usr/bin/env bash
@@ -28,6 +29,8 @@ HEADER = """#!/usr/bin/env bash
 #
 # Written by factory/bin/detect on {stack}. Check it: the gate runs exactly
 # this, from the main checkout, with a job's worktree as the working directory.
+# `detect --verify` runs it the same way, in a clean checkout of HEAD, so files
+# that are not committed (.env, job worktrees) are not there for it either.
 # It must be non-interactive, must not rewrite files (no --fix, no -u snapshot
 # updates), and must exit non-zero on any failure.
 set -euo pipefail
@@ -232,6 +235,31 @@ def render(found):
     return "\n".join(lines)
 
 
+def verify(script, root):
+    """Run checks.sh the way the gate does: from a clean checkout, not the repo root.
+
+    The main checkout holds every job's worktree under .worktrees/, and a test
+    runner started at the root (Vitest, Jest) collects those copies too. One
+    half-built job left behind then fails "checks pass on main" with a test that
+    is not on main at all. So check out HEAD into a throwaway worktree outside the
+    repo and run there. A repo with no commit to check out runs where it stands.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="factory-detect-"))
+    wt = tmp / root.name
+    added = subprocess.run(["git", "worktree", "add", "--detach", str(wt), "HEAD"],
+                           cwd=root, capture_output=True, text=True).returncode == 0
+    if added:
+        print(f"detect: in a clean checkout of HEAD at {wt}")
+    try:
+        return subprocess.run(["bash", str(script)], cwd=wt if added else root,
+                              capture_output=True, text=True)
+    finally:
+        if added:
+            subprocess.run(["git", "worktree", "remove", "--force", str(wt)],
+                           cwd=root, capture_output=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main(argv):
     if argv and argv[0] in {"-h", "--help"}:
         print(__doc__.strip())
@@ -261,7 +289,7 @@ def main(argv):
         return 0
 
     print("detect: running it...")
-    res = subprocess.run(["bash", str(script)], cwd=root, capture_output=True, text=True)
+    res = verify(script, root)
     tail = "\n".join((res.stdout + res.stderr).rstrip().splitlines()[-15:])
     print(f"detect: checks.sh exited {res.returncode}")
     print("\n".join("  " + l for l in tail.splitlines()))
