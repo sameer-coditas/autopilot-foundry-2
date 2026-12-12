@@ -125,10 +125,12 @@ if [ -z "$SRC" ]; then
   SRC="$(find "$TMP" -maxdepth 1 -type d -name '*-*' | head -1)"
   [ -d "$SRC/factory" ] || die "$FACTORY_REPO does not look like the factory"
 fi
-# issues.md is the queue: yours, not the factory's. The shipped one is a starter
-# for a fresh install, and overwriting a real queue on re-install destroys work
-# that may never have been committed.
-KEEP=(factory/issues.md)
+# Yours, not the factory's, and both are usually uncommitted:
+#   issues.md   the queue
+#   models.json the model and step-cap tuning, which depends on this codebase
+# Overwriting either on re-install silently destroys real work. To take the
+# factory's version of one, delete your copy and re-run.
+KEEP=(factory/issues.md factory/models.json)
 for f in "${FILES[@]}"; do
   [ -f "$SRC/$f" ] || die "missing from the factory: $f"
   skip=

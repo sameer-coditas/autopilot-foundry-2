@@ -44,9 +44,9 @@
     "builder": {
       "primary": "deepseek-v4.1-flash-free",
       "fallback": "hy4-flash-free",
-      "steps": 20,
+      "steps": 30,
       "temperature": 0.1,
-      "why": "The only long agentic loop; deepseek is the strongest coding family here."
+      "why": "The only long agentic loop, and the one that resolves a merge conflict when the base has moved. 20 ran out doing both."
     },
     "reconciler": {
       "primary": "hy4-flash-free",
