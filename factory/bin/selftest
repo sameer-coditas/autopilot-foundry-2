@@ -569,8 +569,12 @@ def _():
     assert "pull_request" in text, "the workflow does not run on pull requests"
     # A PR's branch tip can be green while the merge result is not: the semantic
     # conflict only exists in the merge.
-    assert "merge_commit_sha" in text, \
+    # On pull_request, github.sha is the merge commit made for this run; the
+    # event's merge_commit_sha can still be the previous push's.
+    assert "pull_request.head.sha" not in text and "head_ref" not in text, \
         "the workflow checks the branch tip, not the commit the merge would create"
+    assert "merge_commit_sha ||" not in text, \
+        "the workflow can check out the previous push's merge commit instead of this one"
     if is_source_repo():
         sh = read(REPO / "install.sh")
         assert ".github/workflows/factory-checks.yml" in sh, "install.sh does not ship the workflow"
