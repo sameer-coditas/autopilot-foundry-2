@@ -1,0 +1,33 @@
+# The factory's own gate, as a required check on GitHub.
+#
+# factory/bin/job merge runs factory/checks.sh on the merged result before it
+# merges anything. Merging a pull request by hand on GitHub skips that, and a
+# clean textual merge can still produce broken code: two branches inserting a
+# class at the same place merge without conflict and one of them disappears.
+#
+# This runs the same script GitHub-side, so a hand-merge cannot land a red base
+# branch. Turn on branch protection for the default branch and mark "checks"
+# required, or this reports without blocking.
+name: factory checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge commit GitHub would create, not the branch tip: that is
+          # what actually lands, and what the semantic conflict shows up in.
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: factory/checks.sh
+        run: bash factory/checks.sh

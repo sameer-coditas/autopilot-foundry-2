@@ -43,6 +43,7 @@ FILES=(
   factory/dashboard.html factory/issues.md
   .opencode/command/factory.md .opencode/command/factory-plan.md
   .opencode/command/factory-status.md
+  .github/workflows/factory-checks.yml
   .env.example
 )
 

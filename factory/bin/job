@@ -423,6 +423,34 @@ def cmd_sweep(dry=False):
     return swept
 
 
+def base_is_green():
+    """Run checks.sh against a fresh copy of the base branch.
+
+    `job merge` gates the merged result before it merges. A person merging on
+    GitHub skips that, and a textually clean merge can still break the branch:
+    two jobs inserting a class at the same place merge without conflict, and one
+    of them silently disappears — along with its tests, so the suite stays green
+    while the code is broken. After a merge the factory did not perform, check.
+
+    Returns (ok, tail). (None, reason) when it could not be checked.
+    """
+    import tempfile
+    checks = FACTORY / "checks.sh"
+    if not checks.exists():
+        return None, "factory/checks.sh is missing"
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp) / "base"
+        res = run(["git", "worktree", "add", "--detach", str(work), f"origin/{BASE}"], check=False)
+        if res.returncode != 0:
+            return None, f"could not check out origin/{BASE}"
+        try:
+            out = subprocess.run(["bash", str(checks)], cwd=work, capture_output=True, text=True)
+            tail = "\n".join((out.stdout + out.stderr).rstrip().splitlines()[-12:])
+            return out.returncode == 0, tail
+        finally:
+            run(["git", "worktree", "remove", "--force", str(work)], check=False)
+
+
 # ---- Budget: a ceiling across the whole queue ------------------------------
 
 
@@ -805,9 +833,24 @@ def cmd_queue():
         print(f"halt\t-\t-\t-\tbudget {budget['status']}: " + "; ".join(budget["lines"]))
     jobs = {j["issue"]: j for j in all_jobs()}
     # A job is done once its PR is merged on GitHub, which also closes the issue.
+    by_hand = []
     for j in jobs.values():
         if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
+            # `merging` means this factory ran the merge, and gated it on the way.
+            if j["stage"] != "merging":
+                by_hand.append(j["pr"])
             save(advance(sync(j), "merged"))
+    if by_hand:
+        run(["git", "fetch", "origin", BASE], check=False)
+        ok, tail = base_is_green()
+        prs = ", ".join(f"#{n}" for n in by_hand)
+        if ok is False:
+            print(f"halt\t-\t-\t-\t{BASE} is RED after PR {prs} was merged outside the factory; "
+                  f"every job will fail its gate until it is fixed")
+            for line in tail.splitlines():
+                print(f"halt\t-\t-\t-\t  {line}")
+        elif ok is None:
+            print(f"wait\t-\t-\t-\tPR {prs} merged outside the factory; could not check {BASE}: {tail}")
     all_issues = parse_queue()
     queued = [i for i in all_issues if i["status"] == STATUS["queue"]]
     open_numbers = {i["id"] for i in all_issues

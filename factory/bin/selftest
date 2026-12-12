@@ -530,6 +530,33 @@ def _():
         "the current round fetches each review file, 404ing until that reviewer runs"
 
 
+@check("a merge the factory did not run gets the base branch re-gated")
+def _():
+    job = read(BIN / "job")
+    assert "def base_is_green" in job, "bin/job cannot re-check the base branch"
+    queue = job[job.index("def cmd_queue"):]
+    queue = queue[:queue.index("\ndef ")]
+    assert 'j["stage"] != "merging"' in queue, \
+        "cmd_queue does not tell a factory merge from a merge done by hand"
+    assert "base_is_green()" in queue, \
+        "cmd_queue notices a hand merge but never re-checks the base branch"
+
+
+@check("the checks run on GitHub too, so a hand merge cannot land a red base")
+def _():
+    wf = REPO / ".github" / "workflows" / "factory-checks.yml"
+    assert wf.exists(), "no workflow runs factory/checks.sh on GitHub"
+    text = read(wf)
+    assert "factory/checks.sh" in text, "the workflow does not run the factory's checks"
+    assert "pull_request" in text, "the workflow does not run on pull requests"
+    # A PR's branch tip can be green while the merge result is not: the semantic
+    # conflict only exists in the merge.
+    assert "merge_commit_sha" in text, \
+        "the workflow checks the branch tip, not the commit the merge would create"
+    sh = read(REPO / "install.sh")
+    assert ".github/workflows/factory-checks.yml" in sh, "install.sh does not ship the workflow"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:
