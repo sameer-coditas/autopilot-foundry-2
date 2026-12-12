@@ -55,10 +55,36 @@ def node_runner(root):
     return "npm", "npm ci --prefer-offline --no-audit --no-fund" if (root / "package-lock.json").exists() else "npm install"
 
 
+COMPOSE_FILES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+# Scripts that bring a database up to date, in the order they have to run.
+DB_SCRIPTS = ("db:push", "db:migrate", "migrate", "db:seed", "seed", "db:setup")
+
+
+def services(root):
+    """Steps that start what the tests need, before any test runs.
+
+    A suite that talks to a database fails on a clean checkout unless something
+    starts it first. The gate runs checks.sh for every job, so a missing service
+    does not look like a missing service — it looks like a factory that cannot
+    pass anything.
+    """
+    steps = []
+    compose = next((f for f in COMPOSE_FILES if (root / f).exists()), None)
+    if compose:
+        steps.append(("services", "docker compose up -d --wait || docker compose up -d"))
+    scripts = pkg_scripts(root)
+    if scripts:
+        runner, _ = node_runner(root)
+        for name in DB_SCRIPTS:
+            if name in scripts:
+                steps.append(("db", f"{runner} run {name}"))
+    return steps
+
+
 def detect_node(root):
     scripts = pkg_scripts(root)
     runner, install = node_runner(root)
-    out = {"stack": f"node ({runner})", "install": install, "steps": []}
+    out = {"stack": f"node ({runner})", "install": install, "steps": list(services(root))}
     # Only scripts the repo actually defines, in the order they should run.
     for name in ("lint", "typecheck", "type-check", "tsc", "build"):
         if name in scripts and name != "build":
@@ -106,7 +132,7 @@ def detect_python(root):
     if not steps:
         return None
     return {"stack": "python" + (" (uv)" if uses_uv else " (poetry)" if uses_poetry else ""),
-            "install": install, "steps": steps}
+            "install": install, "steps": services(root) + steps}
 
 
 def detect_go(root):
@@ -142,7 +168,7 @@ def detect_java(root):
             "steps": [("test", f"{wrapper} test"), ("build", f"{wrapper} build -x test")]}
 
 
-def runnable(cmd):
+def runnable(cmd):  # noqa: D401
     """Is the first token of this command actually on PATH?
 
     A repo that configures ruff does not necessarily have ruff installed. Emitting

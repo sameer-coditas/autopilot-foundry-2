@@ -625,6 +625,30 @@ def _():
         "the builder is never told it may be handed a half-merged tree"
 
 
+@check("checks.sh starts what the tests need before running them")
+def _():
+    det = read(BIN / "detect")
+    assert "def services" in det, "detect never starts a repo's services"
+    assert "docker compose up" in det, "detect does not bring up a compose stack"
+    assert "db:push" in det and "db:seed" in det, \
+        "detect does not run the schema and seed scripts a database-backed suite needs"
+    # Services must come before the test step, or the tests meet an empty database.
+    node = det[det.index("def detect_node"):det.index("def detect_python")]
+    assert "services(root)" in node, "the node path does not start services"
+
+
+@check("the CI workflow installs what this repo's checks need")
+def _():
+    wf = REPO / ".github" / "workflows" / "factory-checks.yml"
+    if not wf.exists():
+        return
+    t = read(wf)
+    for need in ("setup-node", "setup-python", "pnpm/action-setup"):
+        assert need in t, f"the workflow cannot run a repo that needs {need}"
+    assert "SUNSET_NPM_TOKEN" in t, \
+        "the workflow has no private-registry token, so a Sunset repo fails at install"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:

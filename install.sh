@@ -81,6 +81,27 @@ else
   bad "opencode is not installed: https://opencode.ai"
 fi
 
+# Whatever this repo needs to build. Missing tools are a warning, not a refusal:
+# only checks.sh passing decides, and it is run in step 4.
+if [ -f package.json ]; then
+  node -v >/dev/null 2>&1 && say "ok   node $(node -v)" || bad "node is not installed (the repo has a package.json)"
+  if grep -q '"packageManager": *"pnpm' package.json 2>/dev/null || [ -f pnpm-lock.yaml ]; then
+    command -v pnpm >/dev/null && say "ok   pnpm $(pnpm -v 2>/dev/null)" || bad "pnpm is not installed: npm i -g pnpm"
+  fi
+  # A private registry needs a token this script must never read or print.
+  if grep -rqs '"@coditas-ai/' package.json apps/*/package.json packages/*/package.json 2>/dev/null; then
+    if grep -qs '@coditas-ai:registry' "$HOME/.npmrc"; then say "ok   ~/.npmrc has the @coditas-ai registry"
+    else bad "the repo depends on @coditas-ai packages but ~/.npmrc has no @coditas-ai:registry line.
+       Sign in at npm.therixai.com and add its two lines, or pnpm install fails."; fi
+  fi
+fi
+for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+  [ -f "$f" ] || continue
+  if docker info >/dev/null 2>&1; then say "ok   docker is running ($f)"
+  else bad "$f is here but docker is not running; the tests that need it will fail"; fi
+  break
+done
+
 if ! command -v gh >/dev/null; then
   bad "gh is not installed: https://cli.github.com"
 elif gh auth status >/dev/null 2>&1; then
