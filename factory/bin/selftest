@@ -578,6 +578,15 @@ def _():
             f"a job stalled in `{stage}` has no way out: needs-human is not a legal move from it"
 
 
+@check("re-installing does not overwrite the queue")
+def _():
+    if not is_source_repo():
+        return
+    sh = read(REPO / "install.sh")
+    assert "KEEP=(" in sh and "factory/issues.md" in sh.split("KEEP=(")[1][:80], \
+        "install.sh copies factory/issues.md unconditionally, so a re-install destroys the queue"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:

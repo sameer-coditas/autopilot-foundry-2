@@ -125,8 +125,15 @@ if [ -z "$SRC" ]; then
   SRC="$(find "$TMP" -maxdepth 1 -type d -name '*-*' | head -1)"
   [ -d "$SRC/factory" ] || die "$FACTORY_REPO does not look like the factory"
 fi
+# issues.md is the queue: yours, not the factory's. The shipped one is a starter
+# for a fresh install, and overwriting a real queue on re-install destroys work
+# that may never have been committed.
+KEEP=(factory/issues.md)
 for f in "${FILES[@]}"; do
   [ -f "$SRC/$f" ] || die "missing from the factory: $f"
+  skip=
+  for k in "${KEEP[@]}"; do [ "$f" = "$k" ] && [ -f "$f" ] && skip=1; done
+  [ -n "$skip" ] && continue
   mkdir -p "$(dirname "$f")"
   cp "$SRC/$f" "$f"
 done
