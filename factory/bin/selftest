@@ -301,6 +301,17 @@ def _():
         "the builder was never told to read the reconciled findings"
 
 
+@check("bin/agent runs opencode in the main checkout without --dir, which opencode 2.x rejects")
+def _():
+    src = read(BIN / "agent")
+    call = src[src.index('cmd = ["opencode", "run"'):]
+    call = call[:call.index("start = time.monotonic()")]
+    assert '"--dir"' not in call, \
+        "bin/agent passes --dir to `opencode run`; opencode 2.x fails with Unrecognized flag: --dir"
+    assert 'env["PWD"] = str(REPO)' in src and "cwd=REPO" in src, \
+        "bin/agent must set both cwd and $PWD to the main checkout; opencode 2.x reads $PWD"
+
+
 @check("the api key is read from .env without overriding the shell, and never written to disk")
 def _():
     src = read(BIN / "agent")
