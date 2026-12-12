@@ -88,11 +88,22 @@ if [ -f package.json ]; then
   if grep -q '"packageManager": *"pnpm' package.json 2>/dev/null || [ -f pnpm-lock.yaml ]; then
     command -v pnpm >/dev/null && say "ok   pnpm $(pnpm -v 2>/dev/null)" || bad "pnpm is not installed: npm i -g pnpm"
   fi
-  # A private registry needs a token this script must never read or print.
+  # @coditas-ai packages come from a private registry, set up in two places
+  # (npm.therixai.com/agents.md): the registry line belongs to the project and is
+  # committed; the token belongs to you and never is. This reads neither token.
   if grep -rqs '"@coditas-ai/' package.json apps/*/package.json packages/*/package.json 2>/dev/null; then
-    if grep -qs '@coditas-ai:registry' "$HOME/.npmrc"; then say "ok   ~/.npmrc has the @coditas-ai registry"
-    else bad "the repo depends on @coditas-ai packages but ~/.npmrc has no @coditas-ai:registry line.
-       Sign in at npm.therixai.com and add its two lines, or pnpm install fails."; fi
+    if grep -qs '@coditas-ai:registry' .npmrc 2>/dev/null; then
+      say "ok   .npmrc points @coditas-ai at the private registry"
+    else
+      bad "the repo depends on @coditas-ai packages but its .npmrc has no registry line. Add and commit:
+         @coditas-ai:registry=https://npm.therixai.com/"
+    fi
+    if grep -qs 'npm.therixai.com/:_authToken' "$HOME/.npmrc" 2>/dev/null; then
+      say "ok   ~/.npmrc carries a registry token"
+    else
+      bad "~/.npmrc has no npm.therixai.com token, so installing @coditas-ai packages fails.
+         Get yours from the setup guide at npm.therixai.com. It goes in ~/.npmrc only — never in the repo."
+    fi
   fi
 fi
 # The ux and ui reviewers look at rendered pages with it. Missing is survivable
