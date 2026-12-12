@@ -93,6 +93,15 @@ def now():
 # order matters only when someone has both: the buildathon's own key wins,
 # because that is the key handed out for the event.
 PROFILE_BY_KEY = (("BUILDATHON_API_KEY", "therix"), ("OPENROUTER_API_KEY", "openrouter"))
+# .env ships with the prefix of each key as a hint. A hint left unfilled must not
+# select a profile and send every call to an endpoint that will refuse it.
+PLACEHOLDERS = {"llm_", "sk-or-v1-", "sk-or-", "<your key>", "..."}
+
+
+def keyed(env):
+    """True when `env` holds a key someone actually filled in."""
+    value = os.environ.get(env, "").strip()
+    return bool(value) and value not in PLACEHOLDERS
 
 
 def default_profile():
@@ -106,7 +115,7 @@ def default_profile():
     if named:
         return named
     for env, prof in PROFILE_BY_KEY:
-        if os.environ.get(env, "").strip():
+        if keyed(env):
             return prof
     return None
 
