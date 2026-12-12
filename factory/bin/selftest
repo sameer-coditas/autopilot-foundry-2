@@ -481,6 +481,26 @@ def _():
         assert gone not in chrome, f"the dashboard still names the Claude model {gone!r}"
 
 
+@check("the dashboard's helpers are not shadowed where they are called")
+def _():
+    dash = read(FACTORY / "dashboard.html")
+    script = dash[dash.index("<script>"):]
+    helpers = set(re.findall(r"^(?:function|const)\s+(\w+)\s*[=(]", script, re.M))
+    # A local binding that reuses a helper's name turns a call into a TypeError at
+    # render time, which no parse check catches: `const human = ...` inside card()
+    # once shadowed human(), and the first card to render threw.
+    for fn in re.finditer(r"^function (\w+)\(([^)]*)\)\s*\{", script, re.M):
+        name, start = fn.group(1), fn.end()
+        depth, i = 1, start
+        while i < len(script) and depth:
+            depth += (script[i] == "{") - (script[i] == "}")
+            i += 1
+        body = script[start:i]
+        locals_ = set(re.findall(r"\b(?:const|let|var)\s+(\w+)\s*=", body))
+        clash = {v for v in locals_ & helpers if v != name and f"{v}(" in body}
+        assert not clash, f"{name}() declares {sorted(clash)}, shadowing a helper it also calls"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:

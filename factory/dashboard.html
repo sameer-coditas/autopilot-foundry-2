@@ -471,10 +471,10 @@ function links(job) {
 
 function card(job, rounds) {
   const live = LIVE.has(job.stage)
-  const human = job.stage === 'needs-human'
+  const needsHuman = job.stage === 'needs-human'
   const done = job.stage === 'merged' || job.stage === 'rejected'
   const [num, ...slug] = job.id.split('-')
-  const flag = human ? '<span class="flag">your call</span>'
+  const flag = needsHuman ? '<span class="flag">your call</span>'
     : job.stage === 'needs-info' ? '<span class="flag wait">asked author</span>'
     : job.stage === 'rejected' ? '<span class="flag wait">rejected</span>' : ''
   const risk = job.intake?.risk
@@ -487,7 +487,7 @@ function card(job, rounds) {
     `<span>${elapsed(job)}</span>`,
   ].join('')
   return `
-    <article class="card ${live ? 'live' : ''} ${human ? 'human' : ''} ${done ? 'done' : ''} ${job.stage}"
+    <article class="card ${live ? 'live' : ''} ${needsHuman ? 'human' : ''} ${done ? 'done' : ''} ${job.stage}"
              data-job="${esc(job.id)}" tabindex="0">
       <div class="card-top">
         ${live ? '<span class="pulse" aria-label="running"></span>' : ''}
@@ -498,7 +498,7 @@ function card(job, rounds) {
       <div class="links">${links(job)}</div>
       ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
       <div class="meta">${meta}</div>
-      ${human ? `<div class="hint">${job.pr ? `merge PR #${job.pr} to approve<br>` : ''}or give feedback: /factory &lt;anything&gt;</div>` : ''}
+      ${needsHuman ? `<div class="hint">${job.pr ? `merge PR #${job.pr} to approve<br>` : ''}or: factory/bin/job feedback &lt;n&gt;</div>` : ''}
     </article>`
 }
 
