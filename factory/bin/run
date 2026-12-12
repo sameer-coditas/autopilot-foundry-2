@@ -12,6 +12,11 @@ that need one, and stops when every job is merged, rejected, or waiting on a
 human. State lives in files, so killing this and starting it again resumes.
 
 Each job runs in its own thread; `concurrency` in config.json caps how many.
+
+While it runs it reports to the buildathon's Factory Floor big screen through
+factory/bin/floor: its stages at the start, a heartbeat every minute from a
+background thread, and done once the queue is drained. A report that fails is
+logged and ignored. Without FACTORY_FLOOR_TOKEN nothing is sent.
 """
 
 import json
@@ -31,12 +36,14 @@ PORTS = CONFIG["ports"]
 
 PROFILE = []
 STUCK = set()          # jobs that came back unchanged; retrying only repeats it
+FLOOR = {"stage": None, "now": None, "status": None}   # what the next heartbeat reports
 _print_lock = threading.Lock()
 
 
 def say(msg):
     with _print_lock:
         print(msg, flush=True)
+    FLOOR["now"] = msg          # the big screen shows what the factory said last
 
 
 def sh(*args, stdin=None):
@@ -95,6 +102,7 @@ def drive(job_id):
         if step is None:
             say(f"{job_id}: unknown stage {stage!r}, stopping")
             return stage
+        FLOOR["stage"] = stage
         if step(job) is False:
             return load(job_id)["stage"]
     say(f"{job_id}: too many steps, stopping")
@@ -311,6 +319,86 @@ STAGES = {
 }
 
 
+# ---- The Factory Floor big screen -------------------------------------------
+
+
+_floor_said = [None]
+
+
+def floor(kind, *words, status=None):
+    """One report through factory/bin/floor. Never raises, never blocks a job for long.
+
+    A subprocess with a hard timeout, so nothing a report does (a hung socket,
+    a bad payload, a bug in floor) can reach the jobs. Logs only what changed:
+    a screen that is down is worth one line, not one a minute.
+    """
+    args = [str(BIN / "floor"), kind, *words]
+    if kind != "stages":
+        for key, value in (("--stage", FLOOR["stage"]), ("--now", FLOOR["now"]),
+                           ("--status", status or FLOOR["status"])):
+            if value:
+                args += [key, str(value)]
+    timeout = float(CONFIG.get("floor", {}).get("timeout_s", 5)) + 10
+    try:
+        res = subprocess.run(args, cwd=REPO, capture_output=True, text=True, timeout=timeout,
+                             stdin=subprocess.DEVNULL)
+        line = ((res.stderr or res.stdout).strip().splitlines() or [""])[-1]
+    except Exception as e:
+        line = f"floor: {kind} not sent: {type(e).__name__}"
+    quiet = line.startswith(f"floor: sent {kind}") or line == _floor_said[0]
+    if line and not quiet:
+        with _print_lock:                    # not say(): this is not what the factory is doing
+            print(line, flush=True)
+    _floor_said[0] = line
+    return line
+
+
+def floor_start():
+    """Announce the stages and report at once, then every `floor.heartbeat_s` seconds.
+
+    All of it on a background thread, so even the first reports cannot delay the
+    first job. Returns (stop event, thread).
+    """
+    stop = threading.Event()
+    interval = float(CONFIG.get("floor", {}).get("heartbeat_s", 60))
+    FLOOR["stage"] = FLOOR["stage"] or next(iter(STAGES))
+
+    def beat():
+        try:
+            if floor("stages", *STAGES).startswith("floor: off"):
+                return
+            floor("heartbeat")
+            while not stop.wait(interval):
+                floor("heartbeat")
+        except Exception as e:               # floor() never raises; this is belt and braces
+            with _print_lock:
+                print(f"floor: heartbeats stopped: {type(e).__name__}: {e}", flush=True)
+
+    thread = threading.Thread(target=beat, name="floor-heartbeat", daemon=True)
+    thread.start()
+    return stop, thread
+
+
+def floor_finish(beats, rows):
+    """Done only when nothing is left: the first done is the factory's finish time."""
+    stop, thread = beats
+    stop.set()
+    thread.join(float(CONFIG.get("floor", {}).get("timeout_s", 5)) + 10)   # stages before done
+    if _floor_said[0] and _floor_said[0].startswith("floor: off"):
+        return
+    left = {r["action"] for r in rows} - {"skip"}
+    if not left and not STUCK:
+        FLOOR["stage"] = list(STAGES)[-1]
+        FLOOR["now"] = "Queue drained: every issue is finished"
+        floor("done")
+    elif "halt" in left or STUCK:
+        floor("heartbeat", status="blocked")
+    elif left <= {"wait"}:
+        floor("heartbeat", status="waiting_on_human")
+    else:
+        floor("heartbeat")
+
+
 # ---- The queue -------------------------------------------------------------
 
 
@@ -389,37 +477,51 @@ def main(argv):
         if rows[0]["action"] not in {"new", "resume"}:
             print(f"run: issue #{argv[0]} is {rows[0]['action']}: {rows[0]['note']}", file=sys.stderr)
             sys.exit(1)
-        start(rows[0])
+        beats = floor_start()
+        try:
+            start(rows[0])
+        except BaseException:
+            beats[0].set()
+            raise
+        floor_finish(beats, queue_rows())
         return
 
     concurrency = CONFIG["concurrency"]
     seen_halt = False
-    while True:
-        rows = queue_rows()
-        halts = [r for r in rows if r["action"] == "halt"]
-        if halts and not seen_halt:
-            seen_halt = True
-            for r in halts:
-                say(f"HALT: {r['note']}")
-        runnable = [r for r in rows if r["action"] in {"new", "resume"}
-                    and r["job"] not in STUCK]
-        if not runnable:
-            if STUCK:
-                say(f"\nstopped: {len(STUCK)} job(s) made no progress — "
-                    f"{', '.join(sorted(STUCK))}")
-                say("look at factory/jobs/<id>/usage.jsonl: a call that ends at its step "
-                    "cap never finished its work. Raise `steps` in factory/models.json.")
-            break
-        say(f"starting {len(runnable)} job(s), {concurrency} at a time")
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            list(pool.map(start, runnable))
-        if once:
-            break
+    beats = floor_start()
+    try:
+        while True:
+            rows = queue_rows()
+            halts = [r for r in rows if r["action"] == "halt"]
+            if halts and not seen_halt:
+                seen_halt = True
+                FLOOR["status"] = "blocked"
+                for r in halts:
+                    say(f"HALT: {r['note']}")
+            runnable = [r for r in rows if r["action"] in {"new", "resume"}
+                        and r["job"] not in STUCK]
+            if not runnable:
+                if STUCK:
+                    say(f"\nstopped: {len(STUCK)} job(s) made no progress — "
+                        f"{', '.join(sorted(STUCK))}")
+                    say("look at factory/jobs/<id>/usage.jsonl: a call that ends at its step "
+                        "cap never finished its work. Raise `steps` in factory/models.json.")
+                break
+            say(f"starting {len(runnable)} job(s), {concurrency} at a time")
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                list(pool.map(start, runnable))
+            if once:
+                break
+    except BaseException:
+        beats[0].set()
+        raise
+    rows = queue_rows()
+    floor_finish(beats, rows)
 
     ok, out, _ = job_cmd("summary")
     print()
     print(out)
-    waiting = [r for r in queue_rows() if r["action"] == "wait"]
+    waiting = [r for r in rows if r["action"] == "wait"]
     if waiting:
         print("\nwaiting on a human:")
         for r in waiting:
