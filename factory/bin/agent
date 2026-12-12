@@ -5,7 +5,7 @@ Usage:
   agent <role> <job-id> [--round N] [--port P] [--profile <name>] [-- <extra prompt>]
   agent --models [--profile <name>]     print the resolved model for every role
 
-`role` is an agent in factory/agents/ (intake, spec-writer, builder, approver) or
+`role` is an agent in factory/agents/ (intake, spec-writer, builder, approver, qa) or
 a reviewer lens (code, security, ux, ui), whose model comes from the job's routing.
 
 The agent prompts carry no model: this script resolves one from factory/models.json,
@@ -39,7 +39,7 @@ REVIEW_LENSES = {"code", "security", "ux", "ui"}
 # provider id means an OpenAI-compatible endpoint we configure and key ourselves.
 BUILTIN_PROVIDER = "opencode"
 READ_ONLY = {"intake", "spec-writer", "approver", "reconciler", "reviewer-code",
-             "reviewer-security", "reviewer-ux", "reviewer-ui"}
+             "reviewer-security", "reviewer-ux", "reviewer-ui", "qa"}
 
 
 
@@ -277,11 +277,22 @@ def record(job_id, entry):
         f.write(json.dumps(entry) + "\n")
 
 
-def header(job, job_id, extra, round_n, port):
-    """The prompt header every agent gets, matching the agents' own expectations."""
+def header(job, job_id, extra, round_n, port, role=None):
+    """The prompt header every agent gets, matching the agents' own expectations.
+
+    QA tests the base branch, not the job's branch: its worktree is the detached
+    checkout `job qa` made, and a fix is told which job's criteria to re-check.
+    """
+    qa = role == "qa" and job.get("qa") or {}
+    worktree = qa.get("worktree") or job.get("worktree", "-")
+    branch = f"(detached at origin/{CONFIG['base_branch']})" if qa else job.get("branch", "-")
     line = (f"Job: {job_id}. Job folder: {JOBS / job_id}/. Main checkout: {REPO}. "
-            f"Worktree: {job.get('worktree', '-')}. Branch: {job.get('branch', '-')}. "
+            f"Worktree: {worktree}. Branch: {branch}. "
             f"Base: origin/{CONFIG['base_branch']}. Issue: #{job.get('issue', '-')}.")
+    if qa and job.get("fixes"):
+        line += (f" Fixes: issue #{job['fixes']}"
+                 + (f", job {job['fixes_job']} (factory/jobs/{job['fixes_job']}/)" if job.get("fixes_job") else "")
+                 + "; re-check its acceptance criteria too.")
     if round_n:
         line += f" Round {round_n}."
     if port:
@@ -374,7 +385,9 @@ def main(argv):
     job = json.loads(job_path.read_text()) if job_path.exists() else {}
     model, fallback, steps, temperature = resolve(role, job, cfg)
     runtime = install_runtime(cfg, all_models(cfg))
-    prompt = header(job, job_id, extra, round_n, port)
+    if role == "qa" and not (job.get("qa") or {}).get("commit"):
+        die(f"no QA worktree for {job_id}: run factory/bin/job qa {job_id} first")
+    prompt = header(job, job_id, extra, round_n, port, role)
 
     logs = JOBS / job_id / "logs"
     logs.mkdir(parents=True, exist_ok=True)

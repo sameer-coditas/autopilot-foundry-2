@@ -8,8 +8,10 @@ Usage:
   issues list                    one line per issue: id  status  title
   issues view <id>               the issue as JSON (body, comments, status)
   issues render <id>             the issue as quoted data, for jobs/<id>/issue.md
-  issues set <id> <status>       queued | needs-info | needs-human | done | rejected
+  issues set <id> <status>       queued | needs-info | needs-human | qa-failed | done | rejected
   issues comment <id>            append a comment; body on stdin
+  issues add <author> <title> [--fixes <id>]
+                                 append a new `queued` issue, body on stdin; prints its id
   issues replied <id>            exit 0 if the author replied after the factory's last comment
   issues check                   parse the file and report problems
 
@@ -227,6 +229,46 @@ def cmd_comment(issue_id, body, author=FACTORY_AUTHOR):
     print(f"#{issue_id}: comment by {author}")
 
 
+def cmd_add(author, title, body, fixes=None):
+    """Append a new `queued` issue after the last one; print its id.
+
+    The factory's QA files the bugs it finds this way. Hand-written issues are
+    still added by editing the file. The new block goes right after the last
+    issue's `---` rule, so it lands above the commented-out template.
+    """
+    title, body = " ".join(title.split()), body.strip()
+    if not title or not body:
+        die("an issue needs a title and a body (on stdin)")
+    if fixes is not None:
+        get(fixes)                                    # dies when there is no such issue
+    with Lock():
+        raw = PATH.read_text()
+        lines = raw.splitlines()
+        issues, _ = parse(raw)
+        new_id = max((i["id"] for i in issues), default=0) + 1
+        block = [f"## [{new_id}] {title}", f"status: {STATUSES['queue']}",
+                 f"author: {author}", f"created: {now()[:10]}"]
+        if fixes is not None:
+            block.append(f"fixes: {int(fixes)}")
+        block += [""] + body.splitlines() + ["", "---", ""]
+        if issues:
+            at = issues[-1]["span"][1]                # the last block's `---`, or its end
+            if at < len(lines) and lines[at].strip() == "---":
+                at += 1
+            else:
+                block = ["---", ""] + block
+            while at < len(lines) and not lines[at].strip():
+                at += 1
+        else:
+            at = len(lines)
+        out = lines[:at] + ([""] if at and lines[at - 1].strip() else []) + block + lines[at:]
+        tmp = PATH.with_suffix(".md.tmp")
+        tmp.write_text("\n".join(out) + "\n")
+        tmp.replace(PATH)
+    commit_queue(f"issue #{new_id} filed by {author}")
+    print(new_id)
+
+
 def quote(text):
     return "\n".join("> " + line for line in (text.strip() or "(empty)").splitlines())
 
@@ -293,6 +335,8 @@ def main(argv):
         cmd_set(args[0], args[1])
     elif cmd == "comment" and len(args) in {1, 2}:
         cmd_comment(args[0], sys.stdin.read(), *(args[1:]))
+    elif cmd == "add" and len(args) in {2, 4} and (len(args) == 2 or args[2] == "--fixes"):
+        cmd_add(args[0], args[1], sys.stdin.read(), *(args[3:]))
     elif cmd == "replied" and len(args) == 1:
         cmd_replied(args[0])
     elif cmd == "check" and not args:

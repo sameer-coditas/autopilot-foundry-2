@@ -15,8 +15,9 @@ Do not re-plan, re-order or second-guess the pipeline — the script is the
 orchestrator and it owns every decision about what runs next. Your only job is
 to run it and relay what it said.
 
-When it finishes, summarise in a few lines: which issues merged, which are
-waiting on a human and why, and the totals from the table it printed.
+When it finishes, summarise in a few lines: which issues passed QA and are done,
+which failed QA (and the fix issue each one filed), which are waiting on a human
+and why, and the totals from the table it printed.
 
 Common arguments: `run` with no argument drains everything; a number runs one
 issue; `--plan` shows what it would do without doing it.

@@ -83,6 +83,7 @@ FIRST_LINES = {
     "reviewer-ux": (r"VERDICT: PASS \| CHANGES", ["PASS", "CHANGES"]),
     "reviewer-ui": (r"VERDICT: PASS \| CHANGES", ["PASS", "CHANGES"]),
     "reconciler": (r"RECONCILED:", []),
+    "qa": (r"QA: PASS \| FAIL \| BLOCKED", ["PASS", "FAIL", "BLOCKED"]),
 }
 
 
@@ -275,7 +276,7 @@ def _():
 @check("every running stage has a deadline, and the sweep uses them")
 def _():
     src = read(BIN / "job")
-    running = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
+    running = {"intake", "spec", "build", "gate", "review", "approve", "merging", "qa"}
     have = set(CONFIG["deadlines_min"]) - {"_comment"}
     assert running <= have, f"no stall deadline for: {sorted(running - have)}"
     assert "def cmd_sweep" in src and 'DEADLINES.get(job["stage"]' in src, \
@@ -345,7 +346,7 @@ def _():
 def _():
     job, run = read(BIN / "job"), read(BIN / "run")
     trans = re.search(r"TRANSITIONS = \{(.*?)\n\}", job, re.S).group(1)
-    stages = set(re.findall(r'"([a-z-]+)":', trans)) - {"needs-info", "needs-human"}
+    stages = set(re.findall(r'"([a-z-]+)":', trans)) - {"needs-info", "needs-human", "qa-failed"}
     block = re.search(r"STAGES = \{(.*?)\n\}", run, re.S).group(1)
     driven = set(re.findall(r'"([a-z-]+)": do_', block))
     assert stages <= driven, f"bin/run cannot drive: {sorted(stages - driven)}"
@@ -570,7 +571,7 @@ def _():
     for later in ('elif old == "intake"', 'elif old == "gate"', 'elif old == "review"'):
         assert adv.index(later) > guard, \
             f"the sweep's escalation is matched after `{later}`, which it cannot satisfy"
-    running = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
+    running = {"intake", "spec", "build", "gate", "review", "approve", "merging", "qa"}
     trans = re.search(r"TRANSITIONS = \{(.*?)\n\}", job, re.S).group(1)
     for stage in running:
         block = re.search(rf'"{stage}": \{{([^}}]*)\}}', trans)
@@ -659,6 +660,63 @@ def _():
             continue
         assert "command -v agent-browser" in body, \
             f"{name}.md uses agent-browser without checking it exists"
+
+
+# ---- QA: a merged PR is not Done until the base branch passes its criteria
+
+
+@check("a merged PR reaches Done only through QA")
+def _():
+    job = read(BIN / "job")
+    trans = re.search(r"TRANSITIONS = \{(.*?)\n\}", job, re.S).group(1)
+    merging = re.search(r'"merging": \{([^}]*)\}', trans).group(1)
+    assert '"qa"' in merging and '"merged"' not in merging, \
+        "merging no longer leads to qa: a merged PR would skip QA and go straight to Done"
+    assert '"merged"' in re.search(r'"qa": \{([^}]*)\}', trans).group(1), "QA has no way to Done"
+    assert 'check_qa_report(job, "PASS")' in job, "bin/job moves to merged without reading qa.md"
+    merge = job[job.index("def cmd_merge"):]
+    merge = merge[:merge.index("\ndef ")]
+    assert 'advance(sync(job), "merged")' not in merge, "job merge still ends in merged, not qa"
+    queue = job[job.index("def cmd_queue"):]
+    queue = queue[:queue.index("\ndef ")]
+    assert 'advance(sync(j), "qa")' in queue, "a merge done by hand skips QA"
+    assert "qa_failed" in CONFIG["statuses"], "config.json has no status for a failed QA"
+    assert CONFIG["deadlines_min"].get("qa"), "QA has no stall deadline"
+
+
+@check("QA tests the base branch, and a failure becomes a queued issue")
+def _():
+    job, agent = read(BIN / "job"), read(BIN / "agent")
+    qa = job[job.index("def cmd_qa"):]
+    qa = qa[:qa.index("\ndef ")]
+    assert '"--detach"' in qa and 'f"origin/{BASE}"' in qa, \
+        "job qa no longer checks out the base branch for QA"
+    assert 'qa.get("worktree")' in agent, "bin/agent hands QA the job branch, not the QA worktree"
+    assert 'issues("add"' in job and '"--fixes"' in job, "a QA failure is never filed as an issue"
+    assert 'cmd == "add"' in read(BIN / "issues"), "bin/issues cannot add an issue"
+    assert "def as_issue_body" in job, "a QA report could break issues.md when nested in it"
+    assert "def close_qa_chain" in job, "a passing fix never moves the issue it fixed to Done"
+    body = flat(AGENTS / "qa.md")
+    for need in ("## Bugs", "Steps to reproduce", "Screenshots", "COMMIT:", "factory/bin/pw"):
+        assert need in body, f"qa.md no longer asks for {need!r}"
+    run = read(BIN / "run")
+    # The builder is called with its offset twice (the retry), so compare roles, not calls.
+    by_role = {"builder": set(map(int, re.findall(r'"builder".*?port_for\(jid, (\d)\)', run))),
+               "qa": set(map(int, re.findall(r'agent\("qa".*?port_for\(jid, (\d)\)', run)))}
+    by_role.update({r: {int(o)} for r, o in re.findall(r'"(ux|ui)": (\d)', run)})
+    assert all(len(v) == 1 for v in by_role.values()), f"an agent has no single port offset: {by_role}"
+    offsets = [next(iter(v)) for v in by_role.values()]
+    assert len(offsets) == len(set(offsets)), f"two agents of one job share a port: {by_role}"
+
+
+@check("the QA browser is pinned and installed outside the app")
+def _():
+    pw = read(BIN / "pw")
+    version = CONFIG.get("playwright", {}).get("version", "")
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version), "config.json does not pin playwright.version"
+    assert 'CONFIG.get("playwright"' in pw, "bin/pw ignores the pinned version"
+    assert '".factory-runtime"' in pw, "bin/pw installs Playwright into the app's own tree"
+    assert "/.factory-runtime/" in read(REPO / ".gitignore").split(), ".factory-runtime is not ignored"
 
 
 def main(verbose):

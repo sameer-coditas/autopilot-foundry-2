@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Playwright for the QA agent, installed once and the same on every machine.
+
+Usage:
+  pw check                         install on first use; exit 0 when a browser is ready
+  pw shot <url> <out-prefix>       desktop + phone screenshots and the page's errors
+  pw run <script.cjs> [args...]    run a Playwright script; QA_OUT is the script's folder
+
+Playwright lives in <repo>/.factory-runtime/playwright, pinned to `playwright.version`
+in config.json, so it never touches the app's own package.json or lockfile. A
+script `require('playwright')` resolves there through NODE_PATH.
+
+`shot` writes <out-prefix>-desktop.png (1280 wide), <out-prefix>-phone.png
+(390 wide) and <out-prefix>-console.log: console messages, page errors, failed
+requests and responses of 400 or more. It exits 1 only when the page could not
+be opened at all, and screenshots whatever it got either way.
+"""
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+CONFIG = json.loads((REPO / "factory" / "config.json").read_text())
+VERSION = CONFIG.get("playwright", {}).get("version", "1.58.2")
+HOME = REPO / ".factory-runtime" / "playwright"
+MODULES = HOME / "node_modules"
+READY = HOME / f".ready-{VERSION}"
+RUN_TIMEOUT_S = 300
+
+
+def die(msg):
+    print(f"pw: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def ensure():
+    """Install the pinned Playwright and its Chromium, once. Safe to race."""
+    if READY.exists():
+        return
+    if not shutil.which("node") or not shutil.which("npm"):
+        die("node and npm are needed for the browser checks and are not installed")
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(HOME / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if READY.exists():                       # another QA call installed it meanwhile
+            return
+        pkg = MODULES / "playwright" / "package.json"
+        have = json.loads(pkg.read_text()).get("version") if pkg.exists() else None
+        if have != VERSION:
+            if not (HOME / "package.json").exists():
+                (HOME / "package.json").write_text('{"name": "factory-playwright", "private": true}\n')
+            res = subprocess.run(["npm", "install", "--prefix", str(HOME), "--no-audit", "--no-fund",
+                                  f"playwright@{VERSION}"], capture_output=True, text=True)
+            if res.returncode != 0:
+                die(f"could not install playwright@{VERSION}:\n{(res.stderr or res.stdout).strip()[-800:]}")
+        # Idempotent, and fast when the browser is already in Playwright's cache.
+        res = subprocess.run(["node", str(MODULES / "playwright" / "cli.js"), "install", "chromium"],
+                             capture_output=True, text=True)
+        if res.returncode != 0:
+            die(f"could not install chromium for playwright@{VERSION}:\n"
+                f"{(res.stderr or res.stdout).strip()[-800:]}")
+        READY.write_text(VERSION + "\n")
+
+
+def node(script, args, cwd, out_dir, timeout=RUN_TIMEOUT_S):
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(MODULES) + (os.pathsep + env["NODE_PATH"] if env.get("NODE_PATH") else "")
+    env["QA_OUT"] = str(out_dir)
+    try:
+        return subprocess.run(["node", str(script), *args], cwd=cwd, env=env, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        print(f"pw: {Path(script).name} ran past {timeout}s and was stopped", file=sys.stderr)
+        return 124
+
+
+SHOT = r"""
+const { chromium } = require('playwright')
+const fs = require('fs')
+const [url, prefix] = process.argv.slice(2)
+;(async () => {
+  const browser = await chromium.launch()
+  const log = []
+  let opened = true
+  for (const [name, viewport] of [['desktop', { width: 1280, height: 800 }], ['phone', { width: 390, height: 844 }]]) {
+    const page = await browser.newPage({ viewport })
+    page.on('console', (m) => log.push(`[${name}] [console.${m.type()}] ${m.text()}`))
+    page.on('pageerror', (e) => log.push(`[${name}] [pageerror] ${e.message}`))
+    page.on('requestfailed', (r) => log.push(`[${name}] [requestfailed] ${r.url()} ${r.failure()?.errorText || ''}`))
+    page.on('response', (r) => { if (r.status() >= 400) log.push(`[${name}] [http ${r.status()}] ${r.url()}`) })
+    try {
+      await page.goto(url, { waitUntil: 'networkidle', timeout: 30000 })
+    } catch (e) {
+      opened = false
+      log.push(`[${name}] [goto] ${e.message.split('\n')[0]}`)
+    }
+    await page.screenshot({ path: `${prefix}-${name}.png`, fullPage: true }).catch((e) => log.push(`[${name}] [screenshot] ${e.message}`))
+    await page.close()
+  }
+  await browser.close()
+  fs.writeFileSync(`${prefix}-console.log`, log.join('\n') + (log.length ? '\n' : ''))
+  const errors = log.filter((l) => /\[(console\.error|pageerror|requestfailed|http \d+|goto)\]/.test(l)).length
+  console.log(`shot: ${prefix}-desktop.png, ${prefix}-phone.png; ${errors} error line(s) in ${prefix}-console.log`)
+  process.exitCode = opened ? 0 : 1
+})().catch((e) => { console.error(`pw shot: ${e.message}`); process.exitCode = 1 })
+"""
+
+
+def cmd_shot(url, prefix):
+    prefix = Path(prefix).resolve()
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    script = HOME / "shot.cjs"
+    script.write_text(SHOT)
+    return node(script, [url, str(prefix)], cwd=prefix.parent, out_dir=prefix.parent, timeout=120)
+
+
+def cmd_run(script, args):
+    script = Path(script).resolve()
+    if not script.is_file():
+        die(f"no script at {script}")
+    if script.suffix != ".cjs":
+        die("write the script as .cjs: require('playwright') resolves through NODE_PATH, "
+            "which ES module imports ignore")
+    return node(script, args, cwd=script.parent, out_dir=script.parent)
+
+
+def main(argv):
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return 0
+    cmd, args = argv[0], argv[1:]
+    if cmd == "check" and not args:
+        ensure()
+        print(f"pw: playwright {VERSION} and chromium are ready")
+        return 0
+    if cmd == "shot" and len(args) == 2:
+        ensure()
+        return cmd_shot(*args)
+    if cmd == "run" and args:
+        ensure()
+        return cmd_run(args[0], args[1:])
+    die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

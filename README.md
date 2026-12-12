@@ -4,7 +4,9 @@ A software factory that works through a file. Put an issue in
 `factory/issues.md`, run `/factory run`, and agents on open-weight models decide
 whether it's worth building, write a spec, build it, test it with your own
 checks, review it, and open a pull request that closes the issue. The approver
-merges what it's sure of and hands you the rest.
+merges what it's sure of and hands you the rest. After a merge, QA runs the base
+branch, checks every acceptance criterion in a real browser, and only then marks
+the issue done; what fails comes back as a new issue with screenshots and logs.
 
 Built on the structure of
 [ZazenCodes' software factory v2](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2),
@@ -168,7 +170,9 @@ order as the table on screen, filename from the report title.
 ```
 
 `status` is `queued` (run it), `needs-info` (waiting on the author),
-`needs-human` (waiting on you), `done`, or `rejected`. The factory writes the
+`needs-human` (waiting on you), `qa-failed` (merged, but QA filed a fix),
+`done` (merged and QA passed), or `rejected`. An issue QA files carries
+`fixes: <n>`, the issue whose criteria failed. The factory writes the
 status and its own comments back into this file; you write the issues. Because
 it lives in the repo, adding work takes commit access — that is the trust
 boundary that GitHub's label permissions provided in the reference.
@@ -198,7 +202,20 @@ reviewers ─CHANGES───┘  code, + ux & ui on UI changes, + security
         ▼ all PASS
 approver ── APPROVE  → sync with main, gate again, gh pr merge
           └─ ESCALATE → PR ready for you, issue status: needs-human
+        ▼ merged (by the factory, or by you on GitHub)
+qa ── fresh worktree on origin/main, runs the app, checks every criterion
+      with Playwright (factory/bin/pw), screenshots + console and server logs
+   ├─ PASS    → issue status: done
+   ├─ FAIL    → new queued issue "Fix: …" (fixes: n) with steps, screenshots,
+   │            logs; issue status: qa-failed until that fix passes QA
+   └─ BLOCKED → couldn't run the app; issue status: needs-human
 ```
+
+A failed QA never blocks the queue: the job waits without holding a slot, and
+its fix runs through the whole pipeline like any other issue. When the fix's own
+QA passes (it re-checks the original issue's criteria too), both issues move to
+`done`. A false failure can be overruled with
+`factory/bin/job pass <n> <<< "why"`.
 
 One session orchestrates every job, `concurrency` at a time (**3** by default).
 Each job gets its own git worktree and branch. All state lives in
@@ -227,6 +244,7 @@ Agent prompts carry **no model**. Every assignment lives in
 | reviewer-ux | sonnet | `z-ai/glm-4.6` | |
 | reviewer-ui | haiku | `qwen/qwen3-30b-a3b-instruct-2507` | |
 | approver | opus | `qwen/qwen4-max` | final judgment, different family from the builder |
+| qa | — | `moonshotai/kimi-k2.7-code` | shell and browser scripting on the merged base branch |
 
 Every role has a fallback model, tried automatically when the primary errors.
 Prices and ids were verified against the live OpenRouter catalogue on
@@ -287,12 +305,14 @@ factory/
   checks.sh                       your repo's checks (bin/detect writes this)
   agents/                         one prompt per role; no models in them
                                   (planner, intake, spec-writer, builder,
-                                   4 reviewers, reconciler, approver)
+                                   4 reviewers, reconciler, approver, qa)
   bin/detect                      works out a repo's checks, deterministically
   bin/bootstrap                   one-shot setup (fork, install, detect, plan)
   bin/run                         the orchestrator: drains the queue, no LLM
   bin/issues                      the only writer of issues.md
-  bin/job                         the only writer of job.json; refuses illegal moves; merges
+  bin/job                         the only writer of job.json; refuses illegal moves; merges;
+                                  files QA's bugs as issues
+  bin/pw                          pinned Playwright for QA: screenshots, logs, scripts
   bin/agent                       runs one agent on its model; records tokens and cost
   bin/gate                        runs checks.sh in a worktree → round-N/checks.md
   bin/route                       risk + surfaces → the job's reviewers and models

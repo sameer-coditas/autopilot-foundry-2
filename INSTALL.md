@@ -236,6 +236,10 @@ Then tell the user, in a few lines:
 - Every job ends as a PR. The approver merges what it approves; the rest wait at
   `needs-human`. Approve one by merging it on GitHub, or send it back with
   `factory/bin/job feedback <issue>`.
+- A merged PR is QA'd on the base branch in a browser before its issue is `done`.
+  A failure becomes a new queued issue with steps, screenshots and logs. QA
+  installs Playwright into `.factory-runtime/` on first use, so it needs node and
+  npm with network access the first time.
 - `cd factory && python3 -m http.server` for the board, which shows tokens, cost
   and tests per issue.
 - To start carefully, set `concurrency` to 1 in `factory/config.json` and read
