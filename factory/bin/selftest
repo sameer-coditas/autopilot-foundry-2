@@ -864,8 +864,23 @@ def _():
 # ---- The Factory Floor big screen: reports that can never hurt the run
 
 
+FLOOR_TYPES = ("heartbeat", "pipeline", "stage_change", "human_intervention", "artifact", "done")
+
+
+def floor_problems(event, known):
+    """What the real Factory Floor server refuses, as it told us on the day (HTTP 400)."""
+    if event.get("type") not in FLOOR_TYPES:
+        return [f"type must be one of: {', '.join(FLOOR_TYPES)}"]
+    stages = event.get("stages") or known
+    if event["type"] != "pipeline" and event.get("stage") not in (stages or []):
+        return ['send your stages first (type "pipeline", or add "stages" to this event), '
+                'then report a stage from that list']
+    return []
+
+
 def floor_call(kind, *args, token="selftest-floor-token", url=None, server=None):
-    """Run bin/floor against a local stub. Returns (proc, [(headers, body)])."""
+    """Run bin/floor against a local stub that checks events the way the real
+    screen does. Returns (proc, [(headers, body)])."""
     import http.server
     import os
     import threading
@@ -875,11 +890,14 @@ def floor_call(kind, *args, token="selftest-floor-token", url=None, server=None)
 
     class Stub(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
-            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            got.append((dict(self.headers), json.loads(body)))
-            self.send_response(code)
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            got.append((dict(self.headers), body))
+            problems = floor_problems(body, None)
+            status = 400 if problems and code < 400 else code
+            self.send_response(status)
             self.end_headers()
-            self.wfile.write(b'{"error":"nope"}' if code >= 400 else b"{}")
+            self.wfile.write(json.dumps({"error": "invalid event", "problems": problems}).encode()
+                             if status >= 400 else b"{}")
 
         def log_message(self, *a):
             pass
@@ -900,8 +918,10 @@ def floor_call(kind, *args, token="selftest-floor-token", url=None, server=None)
 
 @check("bin/floor sends a heartbeat the big screen can read, with the bearer token")
 def _():
-    proc, got = floor_call("heartbeat", "--stage", "build", "--now", "Writing the API route")
+    proc, got = floor_call("heartbeat", "--stages", "intake,spec,build", "--stage", "build",
+                           "--now", "Writing the API route")
     assert proc.returncode == 0, f"floor heartbeat exited {proc.returncode}: {proc.stderr}"
+    assert "sent heartbeat" in proc.stdout, f"the screen refused the heartbeat: {proc.stderr}"
     assert len(got) == 1, f"expected one POST, got {len(got)}"
     headers, body = got[0]
     assert headers.get("Authorization") == "Bearer selftest-floor-token", "no bearer token sent"
@@ -914,10 +934,27 @@ def _():
     for row in body["usage"]["by_model"]:
         assert set(row) == {"model", "input_tokens", "output_tokens"}, row
     assert "selftest-floor-token" not in proc.stdout + proc.stderr, "floor printed its token"
-    proc, got = floor_call("stages", "intake", "spec", "build")
-    assert got and got[0][1] == {"type": "stages", "stages": ["intake", "spec", "build"]}, got
-    proc, got = floor_call("done")
-    assert got and got[0][1]["type"] == "done" and got[0][1]["status"] == "done", got
+    proc, got = floor_call("pipeline", "intake", "spec", "build")
+    assert got and got[0][1] == {"type": "pipeline", "stages": ["intake", "spec", "build"]}, got
+    assert "sent pipeline" in proc.stdout, f"the screen refused the pipeline: {proc.stderr}"
+    for kind in ("stage_change", "done"):
+        proc, got = floor_call(kind, "--stages", "intake,spec,build", "--stage", "spec")
+        assert f"sent {kind}" in proc.stdout, f"the screen refused {kind}: {proc.stderr}"
+    assert got[0][1]["status"] == "done", got
+    # A stage the screen was never told about is swapped for one it knows.
+    proc, got = floor_call("heartbeat", "--stages", "intake,spec", "--stage", "needs-human")
+    assert "sent heartbeat" in proc.stdout and got[0][1]["stage"] == "intake", got
+
+
+@check("bin/run sends only message types the big screen takes, each with its pipeline")
+def _():
+    run, floor = read(BIN / "run"), read(BIN / "floor")
+    sent = set(re.findall(r'floor\("(\w+)"', run))
+    assert sent and sent <= set(FLOOR_TYPES), f"bin/run sends types the screen refuses: {sent - set(FLOOR_TYPES)}"
+    assert 'floor("pipeline", *STAGES)' in run, "bin/run never announces its pipeline"
+    assert '("--stages", ",".join(STAGES))' in run, \
+        "bin/run's reports do not carry the pipeline, so one lost pipeline makes every report fail"
+    assert 'KINDS = ("pipeline", "heartbeat", "stage_change", "done"' in floor
 
 
 @check("a big screen that is down, refusing or unset never fails the factory")

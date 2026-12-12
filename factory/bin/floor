@@ -2,15 +2,22 @@
 """Report the factory's status to the Factory Floor big screen.
 
 Usage:
-  floor stages <stage>...                        announce the pipeline's stages, in order
-  floor heartbeat [--stage S] [--now T] [--status S]
+  floor pipeline <stage>...                      announce the stages, in order
+  floor heartbeat [--stages a,b,..] [--stage S] [--now T] [--status S]
                                                  one status report, built from the jobs' files
-  floor done [--stage S] [--now T]               the finish message: the first one is the finish time
+  floor stage_change [same options]              a job moved to --stage
+  floor done [--stages a,b,..] [--stage S] [--now T]
+                                                 the finish message: the first one is the finish time
   floor <kind> ... --print                       print the message instead of sending it
 
-factory/bin/run calls this: stages when a run starts, a heartbeat every
-`floor.heartbeat_s` seconds while it runs, and done once the queue is drained.
-Running it by hand sends the same messages.
+factory/bin/run calls this: pipeline when a run starts, stage_change when a job
+moves, a heartbeat every `floor.heartbeat_s` seconds while it runs, and done once
+the queue is drained. Running it by hand sends the same messages.
+
+The screen accepts only a stage from the pipeline it was sent, so the other
+messages carry the pipeline too (`--stages`), which the screen also accepts in
+place of a separate pipeline message: a lost or refused pipeline never leaves
+every later report refused with it.
 
 The token is FACTORY_FLOOR_TOKEN, read from the shell or <repo>/.env (the shell
 wins). It is not the model token. Without it reporting is off and every command
@@ -39,9 +46,11 @@ FLOOR = {k: v for k, v in CONFIG.get("floor", {}).items() if not k.startswith("_
 # The four words the big screen knows. Anything else is a bug here.
 STATUSES = ("working", "blocked", "waiting_on_human", "done")
 # Job stages where a person has to act before the job moves again.
-WAITING = {"needs-info", "needs-human"}
+WAITING = {"needs-info", "needs-human", "qa-failed"}
 # Job stages where nothing more happens to the job.
-FINISHED = {"merged", "rejected", "qa-failed"}
+FINISHED = {"merged", "rejected"}
+# The message types the screen takes. Only the first four are sent from here.
+KINDS = ("pipeline", "heartbeat", "stage_change", "done", "human_intervention", "artifact")
 
 
 def load_dotenv():
@@ -149,16 +158,26 @@ def now_text(all_jobs):
 
 
 def message(kind, stages=None, stage=None, status=None, now=None):
-    """The one place the wire format lives. Check it against the organizers' guide."""
-    if kind == "stages":
-        return {"type": "stages", "stages": list(stages)}
+    """The one place the wire format lives."""
+    if kind not in KINDS:
+        raise ValueError(f"type must be one of {', '.join(KINDS)}, not {kind!r}")
+    stages = [s for s in (stages or []) if s]
+    if kind == "pipeline":
+        return {"type": "pipeline", "stages": stages}
     all_jobs = jobs()
     status = "done" if kind == "done" else (status or status_now(all_jobs))
     if status not in STATUSES:
         raise ValueError(f"status must be one of {', '.join(STATUSES)}, not {status!r}")
+    stage = stage or stage_now(all_jobs)
+    if stages and stage not in stages:
+        # The screen refuses a stage it was not told about.
+        stage = stages[-1] if kind == "done" else stages[0]
+    body = {"type": kind}
+    if stages:
+        body["stages"] = stages
     return {
-        "type": kind,                                    # "heartbeat" or "done"
-        "stage": stage or stage_now(all_jobs),
+        **body,
+        "stage": stage,
         "status": status,
         "now": " ".join((now or now_text(all_jobs)).split())[:140],
         "tests": tests(all_jobs),
@@ -201,16 +220,18 @@ def main(argv):
     show, opts, words = False, {}, []
     while rest:
         a = rest.pop(0)
-        if a in {"--stage", "--now", "--status"} and rest:
+        if a == "--stages" and rest:
+            opts["stages"] = rest.pop(0).split(",")
+        elif a in {"--stage", "--now", "--status"} and rest:
             opts[a[2:]] = rest.pop(0)
         elif a == "--print":
             show = True
         else:
             words.append(a)
     try:
-        if kind == "stages" and words:
-            body = message("stages", stages=words)
-        elif kind in {"heartbeat", "done"} and not words:
+        if kind == "pipeline" and words:
+            body = message("pipeline", stages=words)
+        elif kind in {"heartbeat", "stage_change", "done"} and not words:
             body = message(kind, **opts)
         else:
             print(f"floor: bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}", file=sys.stderr)

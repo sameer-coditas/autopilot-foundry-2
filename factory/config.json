@@ -77,7 +77,7 @@
     "max_file_kb": 64
   },
   "floor": {
-    "_comment": "The buildathon's Factory Floor big screen. factory/bin/floor sends `stages` when a run starts, a heartbeat every `heartbeat_s`, and `done` once the queue is drained. The token is FACTORY_FLOOR_TOKEN in .env; without it nothing is sent. FACTORY_FLOOR_URL overrides `endpoint`.",
+    "_comment": "The buildathon's Factory Floor big screen. factory/bin/floor sends the `pipeline` when a run starts, a `stage_change` when a job moves, a heartbeat every `heartbeat_s`, and `done` once the queue is drained. The token is FACTORY_FLOOR_TOKEN in .env; without it nothing is sent. FACTORY_FLOOR_URL overrides `endpoint`.",
     "endpoint": "https://factory-floor.therixai.com/v1/events",
     "token_env": "FACTORY_FLOOR_TOKEN",
     "heartbeat_s": 60,
