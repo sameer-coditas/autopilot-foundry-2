@@ -25,8 +25,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # The merge commit GitHub would create, not the branch tip: that is
-          # what actually lands, and what a semantic conflict shows up in.
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          # what actually lands, and what a semantic conflict shows up in. On a
+          # pull_request event github.sha is that merge commit, made fresh for
+          # this run. The event's pull_request.merge_commit_sha can still name
+          # the previous push's merge, so a new push would test old code.
+          ref: ${{ github.sha }}
 
       - name: What does this repo need?
         id: repo

@@ -14,5 +14,12 @@
 #   npm run build
 set -euo pipefail
 
+# In the factory's own source repo (it carries install.sh and factory/skills/,
+# an installed repo carries neither) the checks are the factory's contract
+# tests. An installed repo never reaches this: detect rewrites this file.
+if [ -f install.sh ] && [ -d factory/skills ] && [ -x factory/bin/selftest ]; then
+  exec python3 factory/bin/selftest
+fi
+
 echo "factory/checks.sh has no checks yet. Add this repo's test, lint, typecheck and build commands." >&2
 exit 1

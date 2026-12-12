@@ -1,10 +1,22 @@
 {
   "concurrency": 1,
+  "reviewers_in_parallel": false,
   "max_rounds": 3,
   "base_branch": "main",
   "merge_method": "merge",
   "issues_file": "factory/issues.md",
   "commit_queue": true,
+  "github_issues": {
+    "_comment": "A second intake: GitHub issues carrying `label` are imported into issues_file as queued work, and what the factory decides is mirrored back as a label, a comment and a close. `label` is the trust boundary — applying one needs triage access on the repo, the same guarantee committing to issues.md gives. enabled: false leaves the factory file-only. repo: \"\" means this checkout's origin.",
+    "enabled": false,
+    "repo": "",
+    "label": "factory",
+    "max_import": 20,
+    "import_closed": false,
+    "mirror": true,
+    "close_on_done": true,
+    "on_close": "warn"
+  },
   "statuses": {
     "queue": "queued",
     "needs_info": "needs-info",
@@ -36,13 +48,13 @@
     ]
   },
   "deadlines_min": {
-    "_comment": "A job whose stage is older than this is stalled: `job sweep` escalates it and frees its concurrency slot. 0 disables the deadline for that stage.",
-    "intake": 15,
-    "spec": 20,
-    "build": 45,
+    "_comment": "A job whose stage is older than this is stalled: `job sweep` escalates it and frees its concurrency slot. 0 disables the deadline for that stage. Model stages are sized for the buildathon's shared endpoint (about 12-15 tokens a second) with reviewers running one at a time.",
+    "intake": 30,
+    "spec": 40,
+    "build": 90,
     "gate": 15,
-    "review": 30,
-    "approve": 20,
+    "review": 90,
+    "approve": 40,
     "merging": 15
   },
   "budget": {
@@ -51,5 +63,12 @@
     "max_tokens": 0,
     "max_minutes": 0,
     "halt_at_pct": 80
+  },
+  "floor": {
+    "_comment": "The buildathon's Factory Floor big screen. factory/bin/floor sends `stages` when a run starts, a heartbeat every `heartbeat_s`, and `done` once the queue is drained. The token is FACTORY_FLOOR_TOKEN in .env; without it nothing is sent. FACTORY_FLOOR_URL overrides `endpoint`.",
+    "endpoint": "https://factory-floor.therixai.com/v1/events",
+    "token_env": "FACTORY_FLOOR_TOKEN",
+    "heartbeat_s": 60,
+    "timeout_s": 5
   }
 }
