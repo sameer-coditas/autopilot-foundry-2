@@ -128,6 +128,7 @@ no API key and no credits.
 cp .env.example .env
 # BUILDATHON_API_KEY=llm_...        the team token, for the default provider
 # OPENROUTER_API_KEY=sk-or-v1-...   only for --profile openrouter
+# FACTORY_FLOOR_TOKEN=...           the big screen's token (see Factory Floor below)
 ```
 
 **The buildathon model is the default for every role.** It is `qwen3-coder-next`
@@ -296,6 +297,31 @@ Cost is the API-equivalent price from `prices_usd_per_mtok` in `models.json`,
 summed from each agent call's own usage record — not scraped from another
 tool's logs.
 
+## Factory Floor big screen
+
+`factory/bin/run` reports to the buildathon's Factory Floor screen while it
+runs: its stages when it starts, a heartbeat every 60 seconds, and `done` once
+the queue is drained (the first `done` is the finish time, so it is never sent
+while anything is still queued, held, stuck or waiting on a person). Put the
+team's floor token in `.env`; without it nothing is sent:
+
+```bash
+# FACTORY_FLOOR_TOKEN=...   the floor token, not the model token
+```
+
+The heartbeat reports the stage and what the factory last said, a status
+(`working`, `blocked`, `waiting_on_human`), the tests from each job's latest
+gate, human interventions (feedback on an escalated job, or a rejection) and
+running token totals per model from the jobs' `usage.jsonl`. It runs on a
+background thread with a short timeout; a report that fails is logged once and
+ignored. To see a message without sending it:
+
+```bash
+factory/bin/floor heartbeat --print
+```
+
+The endpoint and the interval are `floor` in `config.json`.
+
 ## What's in here
 
 ```
@@ -317,6 +343,7 @@ factory/
   bin/gate                        runs checks.sh in a worktree → round-N/checks.md
   bin/route                       risk + surfaces → the job's reviewers and models
   bin/selftest                    contract tests across prompts, scripts and config
+  bin/floor                       reports status to the Factory Floor big screen
   dashboard.html                  the board and the analytics
   skills/                         the house skills: potato, sunset-ui
 .opencode/command/                /factory, /factory-plan, /factory-status

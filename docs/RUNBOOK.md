@@ -142,6 +142,17 @@ Open <http://localhost:8000/dashboard.html> and leave it on the projector.
 
 ### 7. Run it
 
+First check the big screen will hear from it. Put the floor token in `.env` as
+`FACTORY_FLOOR_TOKEN` (the floor token, not the model token), then:
+
+```bash
+factory/bin/floor heartbeat --print     # what the screen will get
+```
+
+The run sends its stages, a heartbeat a minute and `done` at the end. A tile
+that goes red (STALLED) means three minutes with no report: is `run` still
+going, and does its output show `floor: ... not sent`?
+
 In opencode:
 
 ```
