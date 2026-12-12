@@ -113,7 +113,7 @@ def do_intake(job):
         return fail(job, f"intake failed: {err or out}")
     decision = (first_line(jid, "intake.md") or "").removeprefix("DECISION:").strip()
     if decision == "ACCEPT":
-        ok, out, err = sh(BIN / "route", jid)
+        ok, out, err = sh(BIN / "route", jid, *PROFILE)
         if not ok:
             return fail(job, f"route failed: {err}")
         say(f"{jid} #{job['issue']}: intake ACCEPT — {out}")
@@ -241,14 +241,18 @@ def do_gate(job):
 
 
 def do_review(job):
-    """Every routed lens in parallel, then reconcile if more than one objects."""
+    """Every routed lens (in parallel unless config says otherwise), then reconcile if more than one objects."""
     jid, n = job["id"], job["round"]
     lenses = list(job["agents"]["reviewers"])
     todo = [r for r in lenses if not (JOBS / jid / f"round-{n}" / f"review-{r}.md").exists()]
     offsets = {"ux": 1, "ui": 2}
     if todo:
-        say(f"{jid} #{job['issue']}: reviewing — {', '.join(todo)}")
-        with ThreadPoolExecutor(max_workers=len(todo)) as pool:
+        # A shared, slow endpoint serves one call at a time well: config.json
+        # `reviewers_in_parallel: false` runs the lenses one after another.
+        workers = len(todo) if CONFIG.get("reviewers_in_parallel", True) else 1
+        say(f"{jid} #{job['issue']}: reviewing — {', '.join(todo)}"
+            + ("" if workers > 1 or len(todo) == 1 else " (one at a time)"))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {r: pool.submit(agent, r, jid, round_n=n,
                                       port=port_for(jid, offsets[r]) if r in offsets else None)
                        for r in todo}

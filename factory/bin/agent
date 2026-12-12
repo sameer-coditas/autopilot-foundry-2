@@ -96,7 +96,19 @@ def profile(name):
         for slot, value in prof.get(key, {}).items():
             cfg[key].setdefault(slot, {})
             cfg[key][slot].update(value) if isinstance(value, dict) else None
+    # A profile that names its own provider runs on it, with its own prices and
+    # families on top of the shared tables.
+    if isinstance(prof.get("provider"), dict):
+        cfg["provider"] = prof["provider"]
+    for key in ("prices_usd_per_mtok", "families"):
+        cfg.setdefault(key, {}).update(prof.get(key, {}))
     return cfg
+
+
+def fallback_provider(cfg):
+    """Where a role's fallback model runs: the provider's `fallback_provider`
+    (e.g. opencode's free tier behind a hosted endpoint), else the provider itself."""
+    return cfg["provider"].get("fallback_provider") or cfg["provider"]["id"]
 
 
 def agent_name(role):
@@ -115,7 +127,11 @@ def resolve(role, job, cfg):
         if not model:
             die(f"job has no routed model for the {role} reviewer; run factory/bin/route first")
         steps = cfg.get("reviewer_steps", {}).get(role, 12)
-        return model, None, steps, 0.1
+        # A reviewer's fallback only exists on another provider: the routed
+        # model is the only one this provider is known to serve for the lens.
+        fallback = (cfg.get("reviewer_fallbacks", {}).get(role)
+                    if cfg["provider"].get("fallback_provider") else None)
+        return model, fallback, steps, 0.1
     spec = cfg["agents"].get(role)
     if not spec:
         die(f"no agent {role!r} in models.json (have: {', '.join(cfg['agents'])})")
@@ -164,7 +180,7 @@ def install_runtime(cfg, models_used):
                 "name": provider_cfg.get("name", provider_cfg["id"]),
                 "options": {"baseURL": provider_cfg["base_url"],
                             "apiKey": "{env:" + provider_cfg["api_key_env"] + "}"},
-                "models": {m: {"name": m} for m in sorted(models_used)},
+                "models": {m: model_entry(m, provider_cfg) for m in sorted(models_used)},
             }
         }
     (runtime / "opencode.json").write_text(json.dumps(config, indent=2) + "\n")
@@ -185,6 +201,17 @@ def install_runtime(cfg, models_used):
         (agent_dir / src.name).write_text(
             "---\n" + yaml_block(front) + "---\n" + body.strip() + "\n")
     return runtime
+
+
+def model_entry(model, provider_cfg):
+    """opencode's declaration of one model on our own endpoint. A known context
+    window lets opencode compact before the server rejects an over-long prompt."""
+    entry = {"name": model}
+    limits = provider_cfg.get("model_limits")
+    if limits:
+        entry["tool_call"] = True
+        entry["limit"] = {"context": int(limits["context"]), "output": int(limits["output"])}
+    return entry
 
 
 def limits_for(agent, cfg):
@@ -215,10 +242,13 @@ def yaml_block(data, indent=0):
 
 
 def all_models(cfg):
+    """Every model the configured provider must declare. Fallbacks that run on a
+    separate fallback provider are that provider's, not ours."""
     out = set()
+    own_fallbacks = not cfg["provider"].get("fallback_provider")
     for spec in cfg["agents"].values():
         out.add(spec["primary"])
-        if spec.get("fallback"):
+        if spec.get("fallback") and own_fallbacks:
             out.add(spec["fallback"])
     for table in (cfg["routing"], cfg["surface_reviewers"]):
         for group in table.values():
@@ -289,19 +319,21 @@ def header(job, job_id, extra, round_n, port):
     return line + ("\n\n" + extra if extra else "")
 
 
-def run_once(role, model, steps, temperature, prompt, runtime, cfg, timeout):
+def run_once(role, provider, model, steps, temperature, prompt, runtime, cfg, timeout):
     env = dict(os.environ)
     env["OPENCODE_CONFIG"] = str(runtime / "opencode.json")
     # Our own machines' Claude skills must never leak into a factory call's context.
     env["OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"] = "1"
     env["OPENCODE_DISABLE_EXTERNAL_SKILLS"] = "1"
-    key_env = cfg["provider"].get("api_key_env")
-    if key_env and not env.get(key_env):
-        die(f"{key_env} is not set. Put it in {REPO / '.env'} as\n"
-            f"  {key_env}=sk-or-v1-...\n"
-            f"or export it in your shell.")
+    if provider == cfg["provider"]["id"]:
+        key_env = cfg["provider"].get("api_key_env")
+        if key_env and not env.get(key_env):
+            die(f"{key_env} is not set. Put it in {REPO / '.env'} as\n"
+                f"  {key_env}=<your key>\n"
+                f"or export it in your shell (see .env.example), or switch profile\n"
+                f"with --profile free.")
     cmd = ["opencode", "run", "--dir", str(REPO), "--agent", agent_name(role),
-           "--model", f"{cfg['provider']['id']}/{model}", "--format", "json", "--auto", prompt]
+           "--model", f"{provider}/{model}", "--format", "json", "--auto", prompt]
     start = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
@@ -316,6 +348,15 @@ def run_once(role, model, steps, temperature, prompt, runtime, cfg, timeout):
     if not parsed["ok"] and not parsed["error"]:
         parsed["error"] = (proc.stderr or proc.stdout or "opencode failed").strip()[-400:]
     return parsed
+
+
+TRANSIENT = re.compile(r"\b(502|503|504)\b|bad gateway|service unavailable|gateway timeout|"
+                       r"overloaded|econnreset|connection reset|socket hang up", re.I)
+
+
+def transient(error):
+    """True for a failure that says the server was briefly away, not that the call was wrong."""
+    return bool(error and TRANSIENT.search(str(error)))
 
 
 def check_budget():
@@ -346,6 +387,9 @@ def main(argv):
     cfg = profile(prof)
 
     if argv[0] == "--models":
+        print(f"provider     {cfg['provider']['id']}"
+              + (f"  (fallbacks on {fallback_provider(cfg)})"
+                 if cfg["provider"].get("fallback_provider") else ""))
         for role, spec in cfg["agents"].items():
             print(f"{role:12} {spec['primary']}" + (f"  (fallback {spec['fallback']})" if spec.get("fallback") else ""))
         for risk, group in cfg["routing"].items():
@@ -382,14 +426,20 @@ def main(argv):
     (logs / f"{seq:03d}-{role}.prompt.md").write_text(prompt + "\n")
 
     timeout = cfg["limits"]["call_timeout_s"]
-    attempts = [model] + ([fallback] if fallback else [])
+    attempts = [(cfg["provider"]["id"], model)]
+    if fallback:
+        attempts.append((fallback_provider(cfg), fallback))
     backoff = cfg["limits"].get("backoff_s", [10, 30])
+    retries = int(cfg["limits"].get("max_retries_on_error", 0))
     result = None
-    for n, candidate in enumerate(attempts):
-        result = run_once(role, candidate, steps, temperature, prompt, runtime, cfg, timeout)
+    n = 0
+    while n < len(attempts):
+        provider, candidate = attempts[n]
+        result = run_once(role, provider, candidate, steps, temperature, prompt, runtime, cfg, timeout)
         record(job_id, {
             "ts": now(), "job": job_id, "role": role, "agent": agent_name(role),
-            "model": candidate, "round": int(round_n) if round_n else None,
+            "model": candidate, "provider": provider,
+            "round": int(round_n) if round_n else None,
             "tokens_in": result["tokens_in"], "tokens_out": result["tokens_out"],
             "tokens_reasoning": result["tokens_reasoning"],
             "tokens_total": result["tokens_in"] + result["tokens_out"],
@@ -401,13 +451,20 @@ def main(argv):
         if result["ok"]:
             model = candidate
             break
-        print(f"agent: {role} on {candidate} failed: {result.get('error')}", file=sys.stderr)
-        if n < len(attempts) - 1:
+        print(f"agent: {role} on {provider}/{candidate} failed: {result.get('error')}", file=sys.stderr)
+        if transient(result.get("error")) and retries > 0:
+            # A shared endpoint answers 502/503 while a GPU restarts: the same
+            # model is worth another try before giving the call away.
+            retries -= 1
             time.sleep(backoff[min(n, len(backoff) - 1)])
+            continue
+        n += 1
+        if n < len(attempts):
+            time.sleep(backoff[min(n - 1, len(backoff) - 1)])
 
     subprocess.run([str(FACTORY / "bin" / "job"), "sync", job_id], capture_output=True)
     if not result["ok"]:
-        die(f"{role} failed on every model ({', '.join(attempts)})")
+        die(f"{role} failed on every model ({', '.join(f'{p}/{m}' for p, m in attempts)})")
     reply = (result["final_text"] or "").strip().splitlines()
     print(reply[-1] if reply else f"{role}: no reply")
 

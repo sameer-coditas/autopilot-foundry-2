@@ -1,5 +1,6 @@
 {
   "concurrency": 1,
+  "reviewers_in_parallel": false,
   "max_rounds": 3,
   "base_branch": "main",
   "merge_method": "merge",
@@ -36,13 +37,13 @@
     ]
   },
   "deadlines_min": {
-    "_comment": "A job whose stage is older than this is stalled: `job sweep` escalates it and frees its concurrency slot. 0 disables the deadline for that stage.",
-    "intake": 15,
-    "spec": 20,
-    "build": 45,
+    "_comment": "A job whose stage is older than this is stalled: `job sweep` escalates it and frees its concurrency slot. 0 disables the deadline for that stage. Model stages are sized for the buildathon's shared endpoint (about 12-15 tokens a second) with reviewers running one at a time.",
+    "intake": 30,
+    "spec": 40,
+    "build": 90,
     "gate": 15,
-    "review": 30,
-    "approve": 20,
+    "review": 90,
+    "approve": 40,
     "merging": 15
   },
   "budget": {
