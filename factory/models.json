@@ -51,7 +51,7 @@
     "reconciler": {
       "primary": "hy4-flash-free",
       "fallback": "muse-ember-1.1-free",
-      "steps": 8,
+      "steps": 12,
       "temperature": 0.1,
       "why": "Rules between lenses. Must differ in family from the reviewers it judges."
     },
@@ -84,10 +84,10 @@
     }
   },
   "reviewer_steps": {
-    "code": 10,
-    "security": 12,
-    "ux": 12,
-    "ui": 10
+    "code": 18,
+    "security": 20,
+    "ux": 20,
+    "ui": 16
   },
   "families": {
     "deepseek-v4.1-flash-free": "deepseek",

@@ -30,6 +30,7 @@ CONFIG = json.loads((FACTORY / "config.json").read_text())
 PORTS = CONFIG["ports"]
 
 PROFILE = []
+STUCK = set()          # jobs that came back unchanged; retrying only repeats it
 _print_lock = threading.Lock()
 
 
@@ -287,6 +288,21 @@ def queue_rows():
     return rows
 
 
+def fingerprint(job_id):
+    """What progress looks like: the stage, the round, and the files that exist.
+
+    A job that comes back from drive() with the same fingerprint made no
+    progress, and starting it again will do the same thing again.
+    """
+    try:
+        job = load(job_id)
+    except Exception:
+        return None
+    d = JOBS / job_id
+    files = sorted(p.name for p in d.rglob("*.md"))
+    return (job["stage"], job["round"], tuple(files))
+
+
 def start(row):
     """Create the job if it has none, then drive it."""
     job_id = row["job"]
@@ -297,10 +313,14 @@ def start(row):
             return
         job_id = out.strip()
         say(f"issue #{row['issue']}: created {job_id}")
+    before = fingerprint(job_id)
     try:
         drive(job_id)
     except Exception as e:                      # one job's crash must not end the run
         say(f"{job_id}: crashed — {type(e).__name__}: {e}")
+    if fingerprint(job_id) == before and before is not None:
+        STUCK.add(job_id)
+        say(f"{job_id}: no progress this pass — not starting it again")
 
 
 def main(argv):
@@ -342,8 +362,14 @@ def main(argv):
             seen_halt = True
             for r in halts:
                 say(f"HALT: {r['note']}")
-        runnable = [r for r in rows if r["action"] in {"new", "resume"}]
+        runnable = [r for r in rows if r["action"] in {"new", "resume"}
+                    and r["job"] not in STUCK]
         if not runnable:
+            if STUCK:
+                say(f"\nstopped: {len(STUCK)} job(s) made no progress — "
+                    f"{', '.join(sorted(STUCK))}")
+                say("look at factory/jobs/<id>/usage.jsonl: a call that ends at its step "
+                    "cap never finished its work. Raise `steps` in factory/models.json.")
             break
         say(f"starting {len(runnable)} job(s), {concurrency} at a time")
         with ThreadPoolExecutor(max_workers=concurrency) as pool:

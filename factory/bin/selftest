@@ -587,6 +587,26 @@ def _():
         "install.sh copies factory/issues.md unconditionally, so a re-install destroys the queue"
 
 
+@check("bin/run stops instead of retrying a job that makes no progress")
+def _():
+    run = read(BIN / "run")
+    assert "def fingerprint" in run, "bin/run cannot tell whether a job moved"
+    assert "STUCK" in run, "bin/run has no way to stop retrying a stuck job"
+    assert "not in STUCK" in run, "bin/run collects stuck jobs but starts them again anyway"
+
+
+@check("every agent has enough steps to finish by writing its file")
+def _():
+    # An agent that ends at its step cap never reached the write, so its file
+    # never appears and the job cannot advance — which looks like a hang, not a
+    # budget. Reviewers read the repo, the spec, the build and the diff first.
+    for lens, steps in MODELS["reviewer_steps"].items():
+        assert steps >= 14, \
+            f"the {lens} reviewer has only {steps} steps; it reads six things before it writes"
+    for role, spec in MODELS["agents"].items():
+        assert spec["steps"] >= 10, f"{role} has only {spec['steps']} steps"
+
+
 def main(verbose):
     failed = 0
     for name, fn in results:
